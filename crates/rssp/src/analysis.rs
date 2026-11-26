@@ -20,8 +20,9 @@ use crate::hash::compute_chart_hash_pair;
 use crate::math::{round_dp, round_sig_figs_6};
 use crate::matrix::{MatrixProfile, compute_matrix_profile};
 use crate::parse::{
-    ParsedChartEntry, SSC_VERSION_CHART_NAME_TAG, decode_bytes, decode_chart_desc, decode_unescape,
-    decode_unescape_trim, extract_sections, parse_offset_seconds, parse_version, strip_title_tags,
+    ParsedChartEntry, ParsedSimfileData, SSC_VERSION_CHART_NAME_TAG, decode_bytes,
+    decode_chart_desc, decode_unescape, decode_unescape_trim, extract_sections,
+    parse_offset_seconds, parse_version, strip_title_tags,
 };
 use crate::patterns::{
     CompiledCustomPatterns, PATTERN_COUNT, PatternCounts, PatternVariant,
@@ -1103,7 +1104,7 @@ pub fn analyze_with_scratch(
     scratch: &mut AnalysisScratch,
 ) -> Result<SimfileSummary, String> {
     analyze_with_scratch_impl::<(), fn(ParsedChartNote)>(
-        simfile_data,
+        AnalysisSource::Bytes(simfile_data),
         extension,
         options,
         scratch,
@@ -1126,7 +1127,7 @@ pub fn analyze_prepared_in(
     scratch: &mut AnalysisScratch,
 ) -> Result<SimfileSummary, String> {
     analyze_with_scratch_impl::<(), fn(ParsedChartNote)>(
-        simfile_data,
+        AnalysisSource::Bytes(simfile_data),
         extension,
         &prepared.options,
         scratch,
@@ -1155,7 +1156,7 @@ pub fn analyze_prepared_in_with_notes<T>(
     mut map_note: impl FnMut(ParsedChartNote) -> T,
 ) -> Result<SimfileSummary, String> {
     analyze_with_scratch_impl::<T, _>(
-        simfile_data,
+        AnalysisSource::Bytes(simfile_data),
         extension,
         &prepared.options,
         scratch,
@@ -1165,12 +1166,42 @@ pub fn analyze_prepared_in_with_notes<T>(
     )
 }
 
+/// Analyzes sections already returned by [`extract_sections`] and collects notes.
+/// Pass the same extension used to extract the sections.
+///
+/// # Errors
+///
+/// Returns an error when no supported chart is present.
+pub fn analyze_sections_with_notes<T>(
+    sections: &ParsedSimfileData<'_>,
+    extension: &str,
+    prepared: &PreparedAnalysis,
+    scratch: &mut AnalysisScratch,
+    chart_notes: &mut Vec<Vec<T>>,
+    mut map_note: impl FnMut(ParsedChartNote) -> T,
+) -> Result<SimfileSummary, String> {
+    analyze_with_scratch_impl::<T, _>(
+        AnalysisSource::Sections(sections),
+        extension,
+        &prepared.options,
+        scratch,
+        Some(&prepared.custom_patterns),
+        Some(chart_notes),
+        Some(&mut map_note),
+    )
+}
+
+enum AnalysisSource<'a> {
+    Bytes(&'a [u8]),
+    Sections(&'a ParsedSimfileData<'a>),
+}
+
 // This is the linear analysis pipeline; splitting it would obscure scratch
 // ownership and introduce extra handoffs along the hot path.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::similar_names)]
 fn analyze_with_scratch_impl<T, MapNote: FnMut(ParsedChartNote) -> T>(
-    simfile_data: &[u8],
+    source: AnalysisSource<'_>,
     extension: &str,
     options: &AnalysisOptions,
     scratch: &mut AnalysisScratch,
@@ -1180,7 +1211,14 @@ fn analyze_with_scratch_impl<T, MapNote: FnMut(ParsedChartNote) -> T>(
 ) -> Result<SimfileSummary, String> {
     let total_start_time = Instant::now();
 
-    let parsed_data = extract_sections(simfile_data, extension).map_err(|e| e.to_string())?;
+    let extracted;
+    let parsed_data = match source {
+        AnalysisSource::Bytes(bytes) => {
+            extracted = extract_sections(bytes, extension).map_err(|e| e.to_string())?;
+            &extracted
+        }
+        AnalysisSource::Sections(sections) => sections,
+    };
 
     let mut title_str = parsed_data.title.map_or_else(
         || "<invalid-title>".to_string(),
@@ -1426,7 +1464,7 @@ fn analyze_with_scratch_impl<T, MapNote: FnMut(ParsedChartNote) -> T>(
     let average_bpm = round_dp(average_bpm_raw, 2);
     let global_attacks_opt = parsed_data.attacks.as_deref();
 
-    let entries = parsed_data.notes_list;
+    let entries = &parsed_data.notes_list;
     let entry_count = entries.len();
     let mut chart_summaries = Vec::with_capacity(entry_count);
     let collect_notes = chart_notes.is_some();
@@ -1439,7 +1477,7 @@ fn analyze_with_scratch_impl<T, MapNote: FnMut(ParsedChartNote) -> T>(
     let mut chart_timing_cache = ChartTimingCache::default();
     let options_ref = &options;
     let compiled_custom_patterns_ref = compiled_custom_patterns;
-    for entry in &entries {
+    for entry in entries {
         if let Some((summary, chart_length)) = build_chart_summary(
             entry,
             global_attacks_opt,

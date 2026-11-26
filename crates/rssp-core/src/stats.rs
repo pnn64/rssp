@@ -400,6 +400,18 @@ fn track_holds_core<const L: usize>(
 // Row Parsing
 // ============================================================================
 
+#[inline]
+fn parse_note_row<const L: usize>(line: &[u8]) -> [u8; L] {
+    let line = line.trim_ascii_end();
+    if let Some(row) = line.first_chunk::<L>() {
+        return *row;
+    }
+    // A short row still occupies a slot in the measure. Its missing lanes are empty.
+    let mut row = [b'0'; L];
+    row[..line.len()].copy_from_slice(line);
+    row
+}
+
 pub(crate) fn parse_minimized_rows<const L: usize>(data: &[u8]) -> Vec<[u8; L]> {
     let mut rows = Vec::with_capacity(data.len() / (L + 1));
     rows.extend(min_rows::<L>(data).copied());
@@ -959,12 +971,7 @@ where
                 done = true;
                 break;
             }
-            _ if line.len() >= L => {
-                let mut arr = [0u8; L];
-                arr.copy_from_slice(&line[..L]);
-                measure.push(arr);
-            }
-            _ => {}
+            _ => measure.push(parse_note_row(line)),
         }
     }
 
@@ -1266,12 +1273,11 @@ fn minimize_rows_direct_impl<const L: usize, const BEATS: bool, const NOTES: boo
                     done = true;
                     break;
                 }
-                _ if line.len() >= L => {
-                    output.extend_from_slice(&line[..L]);
+                _ => {
+                    output.extend_from_slice(&parse_note_row::<L>(line));
                     output.push(b'\n');
                     measure_rows += 1;
                 }
-                _ => {}
             }
         }
         if !done {
@@ -1326,10 +1332,8 @@ fn chart_last_beat_impl<const L: usize>(data: &[u8]) -> f64 {
                 last = None;
             }
             _ => {
-                let Some(row) = line.first_chunk::<L>() else {
-                    continue;
-                };
-                if !is_all_zero(row) && row_has_object(row, &mut object_depths) {
+                let row = parse_note_row(line);
+                if !is_all_zero(&row) && row_has_object(&row, &mut object_depths) {
                     last = Some(rows);
                 }
                 rows += 1;
@@ -1403,12 +1407,7 @@ fn minimize_timing_rows<const L: usize>(data: &[u8]) -> (Vec<[u8; L]>, Vec<f32>,
                 done = true;
                 break;
             }
-            _ if line.len() >= L => {
-                let mut arr = [0u8; L];
-                arr.copy_from_slice(&line[..L]);
-                rows.push(arr);
-            }
-            _ => {}
+            _ => rows.push(parse_note_row(line)),
         }
     }
 
@@ -1610,12 +1609,7 @@ pub(crate) fn for_each_minimized_measure_in<const L: usize, F>(
                 done = true;
                 break;
             }
-            _ if line.len() >= L => {
-                let mut arr = [0u8; L];
-                arr.copy_from_slice(&line[..L]);
-                measure.push(arr);
-            }
-            _ => {}
+            _ => measure.push(parse_note_row(line)),
         }
     }
 
@@ -1657,16 +1651,14 @@ fn equally_spaced_impl<const L: usize>(data: &[u8]) -> Vec<bool> {
                 if !spaced {
                     continue;
                 }
-                let Some(row) = line.first_chunk::<L>() else {
-                    continue;
-                };
+                let row = parse_note_row::<L>(line);
                 // A unit stride cannot grow again; the remaining rows only
                 // need note checks, with no zero scan or alignment bookkeeping.
                 if shift == 0 {
                     spaced = row.iter().copied().any(is_note);
                     continue;
                 }
-                if is_all_zero(row) {
+                if is_all_zero(&row) {
                     // Row zero always survives reduction.
                     spaced = rows != 0;
                 } else {
@@ -1722,8 +1714,7 @@ where
                 done = true;
                 break;
             }
-            _ if line.len() >= L => spaced &= line[..L].iter().copied().any(is_note),
-            _ => {}
+            _ => spaced &= parse_note_row::<L>(line).into_iter().any(is_note),
         }
     }
     if !done {
@@ -2299,11 +2290,12 @@ fn fill_densities_impl<const L: usize>(data: &[u8], densities: &mut Vec<usize>) 
                 densities.push(measure_steps);
                 return;
             }
-            _ if line.len() >= L => {
-                let has_step = line[..L].iter().fold(false, |has, &b| has | is_note(b));
+            _ => {
+                let has_step = parse_note_row::<L>(line)
+                    .into_iter()
+                    .fold(false, |has, b| has | is_note(b));
                 measure_steps += usize::from(has_step);
             }
-            _ => {}
         }
     }
 

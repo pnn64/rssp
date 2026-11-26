@@ -1,0 +1,38 @@
+#TITLE:Short note rows;
+#MUSIC:short-rows.ogg;
+#OFFSET:0;
+#BPMS:0=120;
+
+#NOTES:
+     dance-single:
+     Short rows:
+     Hard:
+     1:
+     0,0,0,0,0:
+1000
+0100
+00
+000
+,
+1
+00
+001
+0001
+;
+
+#NOTES:
+     dance-single:
+     Full-width rows:
+     Challenge:
+     1:
+     0,0,0,0,0:
+1000
+0100
+0000
+0000
+,
+1000
+0000
+0010
+0001
+;
