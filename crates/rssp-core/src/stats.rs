@@ -1,3 +1,4 @@
+use crate::routine::RoutineChart;
 use crate::timing::{
     JudgableRowCursor, TimingData, beat_to_note_row, beat_to_note_row_f32, has_nonjudgable_rows,
     note_row_to_beat,
@@ -48,6 +49,8 @@ pub enum ChartNoteType {
 /// A complete note event emitted by RSSP's minimized-row pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedChartNote {
+    /// Participant on the shared Routine field, zero for ordinary charts.
+    pub player: u8,
     pub row_index: usize,
     pub column: usize,
     pub note_type: ChartNoteType,
@@ -66,6 +69,7 @@ struct RawChartNote {
     tail_row_index: u32,
     column: u8,
     note_type: ChartNoteType,
+    player: u8,
 }
 
 impl From<RawChartNote> for ParsedChartNote {
@@ -77,6 +81,7 @@ impl From<RawChartNote> for ParsedChartNote {
             tail_row_index: (note.tail_row_index != NO_TAIL_ROW)
                 .then_some(note.tail_row_index as usize),
             keysound_index: None,
+            player: note.player,
         }
     }
 }
@@ -179,6 +184,7 @@ impl ChartNotesScratch {
             tail_row_index: NO_TAIL_ROW,
             column: column as u8,
             note_type,
+            player: 0,
         });
         if matches!(cell, ChartNoteCell::Hold | ChartNoteCell::Roll) {
             self.hold_heads[column] = Some(note_index);
@@ -1102,7 +1108,7 @@ where
 {
     let mut chart_notes = ChartNotesScratch::default();
     process_chart_in_impl::<L, false, false, _, _>(
-        data,
+        ChartRows::Text(data),
         measure,
         on_rows,
         on_line,
@@ -1110,8 +1116,52 @@ where
     )
 }
 
+#[derive(Clone, Copy)]
+enum ChartRows<'a> {
+    Text(&'a [u8]),
+    Routine(&'a RoutineChart),
+}
+
+fn minimize_routine_core<const L: usize, const KEEP: bool, R, N, C>(
+    chart: &RoutineChart,
+    rows: &mut Vec<[u8; L]>,
+    on_rows: &mut R,
+    on_line: &mut N,
+    on_count: &mut C,
+) -> (Vec<u8>, Vec<usize>)
+where
+    R: FnMut(usize, usize),
+    N: FnMut(&[u8; L], usize, usize, usize, bool),
+    C: FnMut(&[u8; L]) -> RowCount,
+{
+    let mut output = Vec::new();
+    let mut densities = Vec::with_capacity(chart.measure_count().max(1));
+    rows.clear();
+    for measure in 0..chart.measure_count() {
+        if measure != 0 {
+            output.extend_from_slice(b",\n");
+        }
+        let start = rows.len();
+        chart.append_measure(measure, None, rows);
+        finalize_measure::<L, KEEP, _, _, _>(
+            rows,
+            start,
+            measure,
+            &mut output,
+            &mut densities,
+            on_rows,
+            on_line,
+            on_count,
+        );
+    }
+    if densities.is_empty() {
+        densities.push(0);
+    }
+    (output, densities)
+}
+
 fn process_chart_in_impl<const L: usize, const NOTES: bool, const KEEP: bool, R, N>(
-    data: &[u8],
+    input: ChartRows<'_>,
     measure: &mut Vec<[u8; L]>,
     on_rows: &mut R,
     on_line: &mut N,
@@ -1151,14 +1201,19 @@ where
             )
         }
     };
-    let (output, densities) = minimize_chart_core::<L, KEEP, NOTES, _, _, _>(
-        data,
-        measure,
-        on_rows,
-        on_line,
-        &mut count,
-        &mut keysounds,
-    );
+    let (output, densities) = match input {
+        ChartRows::Text(data) => minimize_chart_core::<L, KEEP, NOTES, _, _, _>(
+            data,
+            measure,
+            on_rows,
+            on_line,
+            &mut count,
+            &mut keysounds,
+        ),
+        ChartRows::Routine(chart) => {
+            minimize_routine_core::<L, KEEP, _, _, _>(chart, measure, on_rows, on_line, &mut count)
+        }
+    };
     has_phantom |= phantom_depths.iter().any(|&d| d != 0);
 
     // Fix phantom holds
@@ -1591,7 +1646,7 @@ pub fn minimize_rows_typed_in<const L: usize>(
     scratch: &mut TypedRowsScratch<L>,
 ) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
     let mut chart_notes = ChartNotesScratch::default();
-    minimize_rows_typed_in_impl::<L, false>(data, scratch, &mut chart_notes)
+    minimize_rows_typed_in_impl::<L, false>(ChartRows::Text(data), scratch, &mut chart_notes)
 }
 
 /// Minimizes typed rows and emits resolved note events while reusing storage.
@@ -1601,15 +1656,69 @@ pub fn minimize_rows_typed_in_notes<const L: usize>(
     chart_notes: &mut ChartNotesScratch,
 ) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
     chart_notes.begin(L, data.len() / (L + 1));
-    minimize_rows_typed_in_impl::<L, true>(data, scratch, chart_notes)
+    minimize_rows_typed_in_impl::<L, true>(ChartRows::Text(data), scratch, chart_notes)
+}
+
+/// Analyzes the merged Routine grid and carries its participant and keysound
+/// metadata over to the emitted note events.
+#[doc(hidden)]
+pub fn minimize_routine_rows_in<const L: usize>(
+    chart: &RoutineChart,
+    scratch: &mut TypedRowsScratch<L>,
+    notes: Option<&mut ChartNotesScratch>,
+) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
+    let input = ChartRows::Routine(chart);
+    if let Some(notes) = notes {
+        notes.begin(L, 0);
+        let result = minimize_rows_typed_in_impl::<L, true>(input, scratch, notes);
+        let mut native_rows = chart.native_rows();
+        let mut previous_row = 0;
+        let mut native_row = native_rows.next().unwrap_or_default();
+        for note in &mut notes.notes {
+            let row = note.row_index as usize;
+            if row != previous_row {
+                native_row = native_rows
+                    .nth(row - previous_row - 1)
+                    .expect("valid Routine row");
+                previous_row = row;
+            }
+            let column = note.column as usize;
+            let cell = chart.cell(native_row, column);
+            note.player = cell.player;
+            if let Some(index) = cell.keysound_index {
+                notes
+                    .keysounds
+                    .positions
+                    .push(KeysoundPosition { row, column, index });
+            }
+        }
+        result
+    } else {
+        minimize_rows_typed_in_impl::<L, false>(input, scratch, &mut ChartNotesScratch::default())
+    }
+}
+
+pub(crate) fn minimize_routine(
+    data: &[u8],
+    lanes: usize,
+) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
+    let chart = RoutineChart::parse(data, lanes);
+    match lanes {
+        8 => minimize_routine_rows_in::<8>(&chart, &mut TypedRowsScratch::default(), None),
+        10 => minimize_routine_rows_in::<10>(&chart, &mut TypedRowsScratch::default(), None),
+        _ => unreachable!("unsupported Routine width"),
+    }
 }
 
 fn minimize_rows_typed_in_impl<const L: usize, const NOTES: bool>(
-    data: &[u8],
+    input: ChartRows<'_>,
     scratch: &mut TypedRowsScratch<L>,
     chart_notes: &mut ChartNotesScratch,
 ) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
-    let capacity = data.len() / (L + 1);
+    let capacity = match input {
+        ChartRows::Text(data) => data.len() / (L + 1),
+        ChartRows::Routine(chart) => chart.measure_count() * 3,
+    };
     scratch.clear();
     let TypedRowsScratch { rows } = scratch;
     rows.reserve(capacity);
@@ -1624,7 +1733,7 @@ fn minimize_rows_typed_in_impl<const L: usize, const NOTES: bool>(
     };
 
     let (out, stats, dens) = process_chart_in_impl::<L, NOTES, true, _, _>(
-        data,
+        input,
         rows,
         &mut on_rows,
         &mut on_line,
@@ -2502,6 +2611,7 @@ mod tests {
             scratch.drain().collect::<Vec<_>>(),
             vec![
                 ParsedChartNote {
+                    player: 0,
                     row_index: 1,
                     column: 0,
                     note_type: ChartNoteType::Tap,
@@ -2509,6 +2619,7 @@ mod tests {
                     keysound_index: None,
                 },
                 ParsedChartNote {
+                    player: 0,
                     row_index: 2,
                     column: 1,
                     note_type: ChartNoteType::Hold,
@@ -2516,6 +2627,7 @@ mod tests {
                     keysound_index: None,
                 },
                 ParsedChartNote {
+                    player: 0,
                     row_index: 5,
                     column: 3,
                     note_type: ChartNoteType::Tap,
@@ -2695,6 +2807,7 @@ mod tests {
             notes.drain().collect::<Vec<_>>(),
             [
                 ParsedChartNote {
+                    player: 0,
                     row_index: 0,
                     column: 0,
                     note_type: ChartNoteType::Hold,
@@ -2702,6 +2815,7 @@ mod tests {
                     keysound_index: None,
                 },
                 ParsedChartNote {
+                    player: 0,
                     row_index: 3,
                     column: 4,
                     note_type: ChartNoteType::Tap,

@@ -103,8 +103,13 @@ pub fn compute_chart_peak_nps(
             extension,
         );
 
-        let densities =
-            crate::stats::measure_densities_with_scratch(chart_data, lanes, &mut density_scratch);
+        let routine_densities;
+        let densities = if crate::meta::routine_stepstype_lanes(fields[0]).is_some() {
+            routine_densities = crate::stats::minimize_routine(chart_data, lanes).2;
+            &routine_densities
+        } else {
+            crate::stats::measure_densities_with_scratch(chart_data, lanes, &mut density_scratch)
+        };
         if !densities.iter().any(|&density| density != 0) {
             results.push(ChartNpsInfo {
                 step_type,

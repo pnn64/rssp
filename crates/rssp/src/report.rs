@@ -246,6 +246,8 @@ pub struct ChartSummary {
     pub chart_offset_seconds: f64,
     pub chart_has_own_timing: bool,
     pub minimized_note_data: Vec<u8>,
+    /// The two minimized Routine participant blocks used for hashing and serialization.
+    pub routine_note_data: Option<Vec<u8>>,
     pub music_path: String,
     pub chart_attacks: Option<String>,
     // TODO: remove this property, don't populate chart_attacks from global attacks,

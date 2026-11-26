@@ -1,3 +1,4 @@
+use rssp_core::{meta::routine_stepstype_lanes, routine::RoutineChart};
 use std::borrow::Cow;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -652,11 +653,20 @@ fn build_chart_summary<'a>(
     let compute_patterns = lanes == 4 && options.compute_pattern_counts;
     let want_parity_rows =
         matches!(lanes, 4 | 8) && (options.compute_tech_counts || options.compute_note_annotations);
+    let routine =
+        routine_stepstype_lanes(fields[0]).map(|_| RoutineChart::parse(chart_data, lanes));
     let rows_collected = compute_patterns || want_parity_rows;
     rows4.clear();
     rows8.clear();
     let (mut minimized_chart, mut stats, measure_densities, row_to_beat, last_beat) =
-        if compute_patterns {
+        if let Some(routine) = &routine {
+            let notes = collect_notes.then_some(&mut *chart_notes);
+            if lanes == 8 {
+                stats::minimize_routine_rows_in(routine, rows8, notes)
+            } else {
+                stats::minimize_routine_rows_in::<10>(routine, &mut Default::default(), notes)
+            }
+        } else if compute_patterns {
             let (chart, stats, densities, row_to_beat, last_beat) = if collect_notes {
                 minimize_rows_typed_in_notes::<4>(chart_data, rows4, chart_notes)
             } else {
@@ -858,10 +868,11 @@ fn build_chart_summary<'a>(
         global_bpm_map
     };
 
+    let routine_note_data = routine.map(|chart| chart.minimized_participants(lanes));
     let metrics = compute_derived_chart_metrics(
         &measure_densities,
         bpm_map,
-        &minimized_chart,
+        routine_note_data.as_deref().unwrap_or(&minimized_chart),
         bpms_to_use,
         stream_tokens,
     );
@@ -1052,6 +1063,7 @@ fn build_chart_summary<'a>(
             chart_offset_seconds: chart_offset,
             chart_has_own_timing,
             minimized_note_data: minimized_chart,
+            routine_note_data,
             music_path: chart_music_path,
             chart_attacks,
             chart_has_own_attacks,
@@ -1658,13 +1670,17 @@ pub fn compute_all_hashes(
             }
         };
 
-        // 5. Minimize rows directly into SHA-1 without materializing the chart.
-        let hash = crate::hash::compute_note_data_hash_with_scratch(
-            chart_data,
-            lanes,
-            bpms_to_use,
-            &mut hash_scratch,
-        );
+        let hash = if routine_stepstype_lanes(fields[0]).is_some() {
+            let chart = RoutineChart::parse(chart_data, lanes);
+            crate::hash::compute_chart_hash(&chart.minimized_participants(lanes), bpms_to_use)
+        } else {
+            crate::hash::compute_note_data_hash_with_scratch(
+                chart_data,
+                lanes,
+                bpms_to_use,
+                &mut hash_scratch,
+            )
+        };
 
         results.push(ChartHashInfo {
             step_type,
@@ -1843,6 +1859,7 @@ mod tests {
             chart_notes[0],
             [
                 ParsedChartNote {
+                    player: 0,
                     row_index: 0,
                     column: 0,
                     note_type: ChartNoteType::Tap,
@@ -1850,6 +1867,7 @@ mod tests {
                     keysound_index: None,
                 },
                 ParsedChartNote {
+                    player: 0,
                     row_index: 0,
                     column: 1,
                     note_type: ChartNoteType::Mine,
@@ -1857,6 +1875,7 @@ mod tests {
                     keysound_index: None,
                 },
                 ParsedChartNote {
+                    player: 0,
                     row_index: 0,
                     column: 2,
                     note_type: ChartNoteType::Lift,
@@ -1864,6 +1883,7 @@ mod tests {
                     keysound_index: None,
                 },
                 ParsedChartNote {
+                    player: 0,
                     row_index: 0,
                     column: 3,
                     note_type: ChartNoteType::Fake,
@@ -1871,6 +1891,7 @@ mod tests {
                     keysound_index: None,
                 },
                 ParsedChartNote {
+                    player: 0,
                     row_index: 1,
                     column: 0,
                     note_type: ChartNoteType::Hold,
@@ -1878,6 +1899,7 @@ mod tests {
                     keysound_index: None,
                 },
                 ParsedChartNote {
+                    player: 0,
                     row_index: 3,
                     column: 1,
                     note_type: ChartNoteType::Roll,
@@ -1885,6 +1907,7 @@ mod tests {
                     keysound_index: None,
                 },
                 ParsedChartNote {
+                    player: 0,
                     row_index: 6,
                     column: 0,
                     note_type: ChartNoteType::Tap,

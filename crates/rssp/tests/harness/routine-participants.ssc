@@ -1,0 +1,33 @@
+#VERSION:0.83;
+#TITLE:Routine participants;
+#MUSIC:song.ogg;
+#OFFSET:0;
+#BPMS:0=120;
+
+#NOTEDATA:;
+#STEPSTYPE:dance-routine;
+#DESCRIPTION:Overlapping participants;
+#DIFFICULTY:Hard;
+#METER:7;
+#NOTES:
+21000000
+30000000
+&
+0M000000
+10000001
+00000000
+00000010
+;
+
+#NOTEDATA:;
+#STEPSTYPE:pump-routine;
+#DESCRIPTION:Pump tenth lane;
+#DIFFICULTY:Challenge;
+#METER:9;
+#NOTES:
+1000000000
+0000000000
+&
+0000000000
+0000000001
+;

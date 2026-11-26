@@ -131,6 +131,19 @@ const fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
+#[doc(hidden)]
+#[must_use]
+pub const fn routine_stepstype_lanes(raw: &[u8]) -> Option<usize> {
+    let s = trim_ascii_ws(raw);
+    if s.eq_ignore_ascii_case(b"dance-routine") {
+        Some(8)
+    } else if s.eq_ignore_ascii_case(b"pump-routine") {
+        Some(10)
+    } else {
+        None
+    }
+}
+
 #[inline(always)]
 #[must_use]
 pub const fn supported_stepstype_lanes_bytes(raw: &[u8]) -> Option<usize> {
@@ -150,7 +163,7 @@ pub const fn supported_stepstype_lanes_bytes(raw: &[u8]) -> Option<usize> {
     {
         Some(10)
     } else {
-        None
+        routine_stepstype_lanes(s)
     }
 }
 
@@ -170,6 +183,8 @@ mod tests {
             ("pump-double", 10),
             ("dance-couple", 8),
             ("pump-couple", 10),
+            ("dance-routine", 8),
+            ("pump-routine", 10),
         ] {
             assert_eq!(step_type_lanes(step_type), lanes);
             assert_eq!(

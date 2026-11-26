@@ -20,6 +20,8 @@ pub mod meta;
 pub mod nps;
 pub mod parse;
 pub mod patterns;
+#[doc(hidden)]
+pub mod routine;
 pub mod stats;
 pub mod step_parity;
 pub mod streams;

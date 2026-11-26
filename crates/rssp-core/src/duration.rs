@@ -154,7 +154,11 @@ pub fn compute_chart_durations(
             extension,
         );
 
-        let last_beat = crate::stats::chart_last_beat(chart_data, lanes);
+        let last_beat = if crate::meta::routine_stepstype_lanes(fields[0]).is_some() {
+            crate::stats::minimize_routine(chart_data, lanes).4
+        } else {
+            crate::stats::chart_last_beat(chart_data, lanes)
+        };
 
         let duration_seconds = if last_beat <= 0.0 {
             0.0

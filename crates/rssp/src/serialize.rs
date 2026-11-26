@@ -565,7 +565,11 @@ fn serialize_sm_chart(out: &mut dyn io::Write, chart: &crate::ChartSummary) -> i
         written_bytes += write_all!(out, b":\n")?;
     }
 
-    written_bytes += write_all!(out, &chart.minimized_note_data)?;
+    let notes = chart
+        .routine_note_data
+        .as_deref()
+        .unwrap_or(&chart.minimized_note_data);
+    written_bytes += write_all!(out, notes)?;
     written_bytes += write_all!(out, b";\n")?;
     Ok(written_bytes)
 }
@@ -599,7 +603,7 @@ fn serialize_ssc_chart(out: &mut dyn io::Write, chart: &crate::ChartSummary) -> 
         Prop::own_timing_only_with_default(b"LABELS", DEFAULT_LABELS, PropValue::StrNoEscapeOpt(chart.chart_labels.as_deref())),
         Prop::nonempty_only(b"ATTACKS", PropValue::StrNoEscapeOpt(chart.chart_has_own_attacks.then_some(chart.chart_attacks.as_deref()).flatten())),
         Prop::nonempty_only(b"DISPLAYBPM", PropValue::StrNoEscapeOpt(chart.chart_display_bpm.as_deref())),
-        Prop::nonempty_only(b"NOTES", PropValue::NoteData(&chart.minimized_note_data)),
+        Prop::nonempty_only(b"NOTES", PropValue::NoteData(chart.routine_note_data.as_deref().unwrap_or(&chart.minimized_note_data))),
         Prop::nonempty_only(b"NOTES2", PropValue::Empty), // TODO: write NOTES2 instead of NOTES as needed
     ];
 
@@ -1403,6 +1407,7 @@ mod tests {
             ]),
             tech_notation_str: String::from("BR FS XO"),
             minimized_note_data: b"1000\n0000\n0100\n00M0\n0100\n0000\n0001\n0000\n".to_vec(),
+            routine_note_data: None,
             music_path: if include_nonempty {
                 String::from("chart_music.ogg")
             } else {
