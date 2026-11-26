@@ -1116,6 +1116,32 @@ pub fn bgchanges_values(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+/// Reads the cells of one note row. A bracketed keysound index belongs to the
+/// preceding lane. The caller supplies a row without its comment or delimiter.
+pub fn note_cells(row: &[u8]) -> impl Iterator<Item = (u8, Option<u32>)> + '_ {
+    let mut row = row.trim_ascii();
+    std::iter::from_fn(move || {
+        let (&cell, rest) = row.split_first()?;
+        row = rest;
+        let index = row.strip_prefix(b"[").and_then(|annotation| {
+            let end = find_byte(annotation, b']').unwrap_or(annotation.len());
+            row = annotation.get(end + 1..).unwrap_or_default();
+            let index = annotation[..end].trim_ascii_start();
+            let sign = usize::from(matches!(index.first(), Some(b'+' | b'-')));
+            let digits = index[sign..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let value = std::str::from_utf8(&index[..sign + digits])
+                .ok()?
+                .parse::<i32>()
+                .ok()?;
+            u32::try_from(value).ok()
+        });
+        Some((cell, index))
+    })
+}
+
 #[must_use]
 pub fn split_notes_fields(block: &[u8]) -> (Vec<&[u8]>, &[u8]) {
     let (n, parts, note_data) = split_notes6(block);

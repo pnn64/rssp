@@ -52,6 +52,8 @@ pub struct ParsedChartNote {
     pub column: usize,
     pub note_type: ChartNoteType,
     pub tail_row_index: Option<usize>,
+    /// Index into the simfile's keysound list, when a note has one.
+    pub keysound_index: Option<u32>,
 }
 
 const NO_TAIL_ROW: u32 = u32::MAX;
@@ -74,7 +76,48 @@ impl From<RawChartNote> for ParsedChartNote {
             note_type: note.note_type,
             tail_row_index: (note.tail_row_index != NO_TAIL_ROW)
                 .then_some(note.tail_row_index as usize),
+            keysound_index: None,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeysoundPosition {
+    row: usize,
+    column: usize,
+    index: u32,
+}
+
+#[derive(Default)]
+struct KeysoundPositions {
+    positions: Vec<KeysoundPosition>,
+    measure_start: usize,
+    first_row: usize,
+}
+
+impl KeysoundPositions {
+    fn parse_row<const L: usize>(&mut self, line: &[u8], row: usize) -> [u8; L] {
+        parse_note_row_with(line, |column, index| {
+            self.positions.push(KeysoundPosition { row, column, index });
+        })
+    }
+
+    fn finish_measure(&mut self, source_rows: usize, kept_rows: usize) {
+        let mut kept = self.measure_start;
+        if kept < self.positions.len() {
+            let stride = source_rows / kept_rows;
+            for index in self.measure_start..self.positions.len() {
+                let mut position = self.positions[index];
+                if position.row.is_multiple_of(stride) {
+                    position.row = self.first_row + position.row / stride;
+                    self.positions[kept] = position;
+                    kept += 1;
+                }
+            }
+        }
+        self.positions.truncate(kept);
+        self.measure_start = kept;
+        self.first_row += kept_rows;
     }
 }
 
@@ -83,6 +126,7 @@ impl From<RawChartNote> for ParsedChartNote {
 #[derive(Default)]
 pub struct ChartNotesScratch {
     notes: Vec<RawChartNote>,
+    keysounds: KeysoundPositions,
     has_invalid: bool,
     hold_heads: [Option<usize>; 10],
     lanes: usize,
@@ -93,6 +137,9 @@ impl ChartNotesScratch {
     fn begin(&mut self, lanes: usize, capacity: usize) {
         self.notes.clear();
         self.notes.reserve(capacity);
+        self.keysounds.positions.clear();
+        self.keysounds.measure_start = 0;
+        self.keysounds.first_row = 0;
         self.has_invalid = false;
         self.hold_heads.fill(None);
         self.lanes = lanes;
@@ -154,7 +201,22 @@ impl ChartNotesScratch {
 
     /// Drains resolved events while retaining their allocation.
     pub fn drain(&mut self) -> impl ExactSizeIterator<Item = ParsedChartNote> + '_ {
-        self.notes.drain(..).map(ParsedChartNote::from)
+        let mut keysounds = self.keysounds.positions.iter().peekable();
+        self.notes.drain(..).map(move |raw| {
+            let mut note = ParsedChartNote::from(raw);
+            let at = (note.row_index, note.column);
+            // An annotation can be on an empty cell or a discarded hold head.
+            while keysounds
+                .peek()
+                .is_some_and(|key| (key.row, key.column) < at)
+            {
+                keysounds.next();
+            }
+            note.keysound_index = keysounds
+                .next_if(|key| (key.row, key.column) == at)
+                .map(|key| key.index);
+            note
+        })
     }
 
     /// Capacity of the retained event buffer.
@@ -402,13 +464,29 @@ fn track_holds_core<const L: usize>(
 
 #[inline]
 fn parse_note_row<const L: usize>(line: &[u8]) -> [u8; L] {
+    parse_note_row_with(line, |_, _| {})
+}
+
+#[inline]
+fn parse_note_row_with<const L: usize>(
+    line: &[u8],
+    mut on_keysound: impl FnMut(usize, u32),
+) -> [u8; L] {
     let line = line.trim_ascii_end();
-    if let Some(row) = line.first_chunk::<L>() {
+    if let Some(row) = line.first_chunk::<L>()
+        && !row.contains(&b'[')
+        && line.get(L) != Some(&b'[')
+    {
         return *row;
     }
     // A short row still occupies a slot in the measure. Its missing lanes are empty.
     let mut row = [b'0'; L];
-    row[..line.len()].copy_from_slice(line);
+    for (column, (cell, index)) in crate::parse::note_cells(line).take(L).enumerate() {
+        row[column] = cell;
+        if let Some(index) = index {
+            on_keysound(column, index);
+        }
+    }
     row
 }
 
@@ -883,14 +961,15 @@ fn finalize_measure<const L: usize, const KEEP: bool, R, N, C>(
     on_rows: &mut R,
     on_line: &mut N,
     on_count: &mut C,
-) where
+) -> usize
+where
     R: FnMut(usize, usize),
     N: FnMut(&[u8; L], usize, usize, usize, bool),
     C: FnMut(&[u8; L]) -> RowCount,
 {
     if start == m.len() {
         densities.push(0);
-        return;
+        return 0;
     }
     let rows = reduce_rows(&mut m[start..]);
     m.truncate(start + rows);
@@ -909,16 +988,18 @@ fn finalize_measure<const L: usize, const KEEP: bool, R, N, C>(
         m.clear();
     }
     densities.push(density);
+    rows
 }
 
 // Parser state machine: KEEP retains minimized measures in the typed-row output
 // itself, so typed analysis needs no separate measure allocation or row copy.
-fn minimize_chart_core<const L: usize, const KEEP: bool, R, N, C>(
+fn minimize_chart_core<const L: usize, const KEEP: bool, const NOTES: bool, R, N, C>(
     data: &[u8],
     measure: &mut Vec<[u8; L]>,
     on_rows: &mut R,
     on_line: &mut N,
     on_count: &mut C,
+    keysounds: &mut KeysoundPositions,
 ) -> (Vec<u8>, Vec<usize>)
 where
     R: FnMut(usize, usize),
@@ -942,8 +1023,9 @@ where
         }
 
         match line[0] {
-            b',' => {
-                finalize_measure::<L, KEEP, _, _, _>(
+            b',' | b';' => {
+                let source_rows = measure.len() - start;
+                let kept_rows = finalize_measure::<L, KEEP, _, _, _>(
                     measure,
                     start,
                     midx,
@@ -953,30 +1035,31 @@ where
                     on_line,
                     on_count,
                 );
+                if NOTES {
+                    keysounds.finish_measure(source_rows, kept_rows);
+                }
+                if line[0] == b';' {
+                    done = true;
+                    break;
+                }
                 output.extend_from_slice(b",\n");
                 start = measure.len();
                 midx += 1;
             }
-            b';' => {
-                finalize_measure::<L, KEEP, _, _, _>(
-                    measure,
-                    start,
-                    midx,
-                    &mut output,
-                    &mut densities,
-                    on_rows,
-                    on_line,
-                    on_count,
-                );
-                done = true;
-                break;
+            _ => {
+                let row = if NOTES {
+                    keysounds.parse_row(line, measure.len() - start)
+                } else {
+                    parse_note_row(line)
+                };
+                measure.push(row);
             }
-            _ => measure.push(parse_note_row(line)),
         }
     }
 
     if !done {
-        finalize_measure::<L, KEEP, _, _, _>(
+        let source_rows = measure.len() - start;
+        let kept_rows = finalize_measure::<L, KEEP, _, _, _>(
             measure,
             start,
             midx,
@@ -986,6 +1069,9 @@ where
             on_line,
             on_count,
         );
+        if NOTES {
+            keysounds.finish_measure(source_rows, kept_rows);
+        }
     }
 
     (output, densities)
@@ -1040,6 +1126,7 @@ where
     let mut phantom_depths = [0u32; L];
     let mut object_depths = [0u32; L];
     let mut has_phantom = false;
+    let mut keysounds = std::mem::take(&mut chart_notes.keysounds);
     let mut count = |line: &[u8; L]| {
         if NOTES {
             count_line_notes(
@@ -1064,8 +1151,14 @@ where
             )
         }
     };
-    let (output, densities) =
-        minimize_chart_core::<L, KEEP, _, _, _>(data, measure, on_rows, on_line, &mut count);
+    let (output, densities) = minimize_chart_core::<L, KEEP, NOTES, _, _, _>(
+        data,
+        measure,
+        on_rows,
+        on_line,
+        &mut count,
+        &mut keysounds,
+    );
     has_phantom |= phantom_depths.iter().any(|&d| d != 0);
 
     // Fix phantom holds
@@ -1080,6 +1173,7 @@ where
     }
 
     if NOTES {
+        chart_notes.keysounds = keysounds;
         chart_notes.finish();
     }
 
@@ -1205,15 +1299,23 @@ fn minimize_rows_direct_impl<const L: usize, const BEATS: bool, const NOTES: boo
     let (mut last_m, mut last_r, mut last_rows) = (None, 0, 0);
     let (mut midx, mut measure_rows, mut done) = (0usize, 0usize, false);
     let mut measure_start = 0usize;
+    let mut keysounds = std::mem::take(&mut chart_notes.keysounds);
 
     {
         let mut finish_measure =
-            |output: &mut Vec<u8>, measure_start: usize, rows: usize, measure: usize| {
-                if rows == 0 {
+            |output: &mut Vec<u8>,
+             measure_start: usize,
+             source_rows: usize,
+             measure: usize,
+             keysounds: &mut KeysoundPositions| {
+                if source_rows == 0 {
                     densities.push(0);
                     return;
                 }
-                let rows = reduce_output_measure::<L>(output, measure_start, rows);
+                let rows = reduce_output_measure::<L>(output, measure_start, source_rows);
+                if NOTES {
+                    keysounds.finish_measure(source_rows, rows);
+                }
                 if BEATS {
                     append_row_beats(&mut beats, measure, rows);
                 }
@@ -1261,27 +1363,43 @@ fn minimize_rows_direct_impl<const L: usize, const BEATS: bool, const NOTES: boo
                 continue;
             }
             match line[0] {
-                b',' => {
-                    finish_measure(&mut output, measure_start, measure_rows, midx);
+                b',' | b';' => {
+                    finish_measure(
+                        &mut output,
+                        measure_start,
+                        measure_rows,
+                        midx,
+                        &mut keysounds,
+                    );
+                    if line[0] == b';' {
+                        done = true;
+                        break;
+                    }
                     output.extend_from_slice(b",\n");
                     midx += 1;
                     measure_rows = 0;
                     measure_start = output.len();
                 }
-                b';' => {
-                    finish_measure(&mut output, measure_start, measure_rows, midx);
-                    done = true;
-                    break;
-                }
                 _ => {
-                    output.extend_from_slice(&parse_note_row::<L>(line));
+                    let row: [u8; L] = if NOTES {
+                        keysounds.parse_row(line, measure_rows)
+                    } else {
+                        parse_note_row(line)
+                    };
+                    output.extend_from_slice(&row);
                     output.push(b'\n');
                     measure_rows += 1;
                 }
             }
         }
         if !done {
-            finish_measure(&mut output, measure_start, measure_rows, midx);
+            finish_measure(
+                &mut output,
+                measure_start,
+                measure_rows,
+                midx,
+                &mut keysounds,
+            );
         }
     }
 
@@ -1294,6 +1412,7 @@ fn minimize_rows_direct_impl<const L: usize, const BEATS: bool, const NOTES: boo
     }
 
     if NOTES {
+        chart_notes.keysounds = keysounds;
         chart_notes.finish();
     }
 
@@ -2387,18 +2506,21 @@ mod tests {
                     column: 0,
                     note_type: ChartNoteType::Tap,
                     tail_row_index: None,
+                    keysound_index: None,
                 },
                 ParsedChartNote {
                     row_index: 2,
                     column: 1,
                     note_type: ChartNoteType::Hold,
                     tail_row_index: Some(3),
+                    keysound_index: None,
                 },
                 ParsedChartNote {
                     row_index: 5,
                     column: 3,
                     note_type: ChartNoteType::Tap,
                     tail_row_index: None,
+                    keysound_index: None,
                 },
             ]
         );
@@ -2576,13 +2698,15 @@ mod tests {
                     row_index: 0,
                     column: 0,
                     note_type: ChartNoteType::Hold,
-                    tail_row_index: Some(2)
+                    tail_row_index: Some(2),
+                    keysound_index: None,
                 },
                 ParsedChartNote {
                     row_index: 3,
                     column: 4,
                     note_type: ChartNoteType::Tap,
-                    tail_row_index: None
+                    tail_row_index: None,
+                    keysound_index: None,
                 },
             ]
         );
