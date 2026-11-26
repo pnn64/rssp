@@ -109,16 +109,7 @@ pub fn resolve_difficulty_label(
 
 #[must_use]
 pub fn step_type_lanes(step_type: &str) -> usize {
-    let s = step_type.trim().as_bytes();
-    if s.eq_ignore_ascii_case(b"pump-double") || s.eq_ignore_ascii_case(b"pump_double") {
-        10
-    } else if s.eq_ignore_ascii_case(b"dance-double") || s.eq_ignore_ascii_case(b"dance_double") {
-        8
-    } else if s.eq_ignore_ascii_case(b"pump-single") || s.eq_ignore_ascii_case(b"pump_single") {
-        5
-    } else {
-        4
-    }
+    supported_stepstype_lanes_bytes(step_type.trim().as_bytes()).unwrap_or(4)
 }
 
 #[inline(always)]
@@ -148,9 +139,15 @@ pub const fn supported_stepstype_lanes_bytes(raw: &[u8]) -> Option<usize> {
         Some(4)
     } else if s.eq_ignore_ascii_case(b"pump-single") || s.eq_ignore_ascii_case(b"pump_single") {
         Some(5)
-    } else if s.eq_ignore_ascii_case(b"dance-double") || s.eq_ignore_ascii_case(b"dance_double") {
+    } else if s.eq_ignore_ascii_case(b"dance-double")
+        || s.eq_ignore_ascii_case(b"dance_double")
+        || s.eq_ignore_ascii_case(b"dance-couple")
+    {
         Some(8)
-    } else if s.eq_ignore_ascii_case(b"pump-double") || s.eq_ignore_ascii_case(b"pump_double") {
+    } else if s.eq_ignore_ascii_case(b"pump-double")
+        || s.eq_ignore_ascii_case(b"pump_double")
+        || s.eq_ignore_ascii_case(b"pump-couple")
+    {
         Some(10)
     } else {
         None
@@ -171,6 +168,8 @@ mod tests {
             ("pump-single", 5),
             ("dance-double", 8),
             ("pump-double", 10),
+            ("dance-couple", 8),
+            ("pump-couple", 10),
         ] {
             assert_eq!(step_type_lanes(step_type), lanes);
             assert_eq!(
