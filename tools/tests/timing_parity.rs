@@ -1,5 +1,5 @@
-// Corpus indices are bounded by fixture size; checks stay linear for diagnostics.
-#![allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+// Corpus parity checks and timing diagnostics intentionally stay linear.
+#![allow(clippy::too_many_arguments, clippy::too_many_lines)]
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,33 +10,44 @@ use libtest_mimic::Arguments;
 use serde::Deserialize;
 use walkdir::WalkDir;
 
-use rssp::stats::measure_equally_spaced;
-use rssp::{AnalysisOptions, analyze, step_type_lanes};
+use rssp::report::{TimingSnapshot, build_timing_snapshot};
+use rssp::{AnalysisOptions, analyze};
 
 #[path = "support/parity.rs"]
 mod parity_harness;
+
+#[derive(Debug, Deserialize)]
+struct GoldenTiming {
+    beat0_offset_seconds: f64,
+    beat0_group_offset_seconds: f64,
+    bpms: Vec<(f64, f64)>,
+    stops: Vec<(f64, f64)>,
+    delays: Vec<(f64, f64)>,
+    time_signatures: Vec<(f64, i32, i32)>,
+    warps: Vec<(f64, f64)>,
+    labels: Vec<(f64, String)>,
+    tickcounts: Vec<(f64, i32)>,
+    combos: Vec<(f64, i32, i32)>,
+    speeds: Vec<(f64, f64, f64, i32)>,
+    scrolls: Vec<(f64, f64)>,
+    fakes: Vec<(f64, f64)>,
+}
 
 #[derive(Debug, Deserialize)]
 struct GoldenChart {
     difficulty: String,
     #[serde(rename = "steps_type")]
     step_type: String,
-    peak_nps: f64,
-    notes_per_measure: Vec<u32>,
-    nps_per_measure: Vec<f64>,
-    equally_spaced_per_measure: Vec<bool>,
+    timing: Option<GoldenTiming>,
     #[serde(default)]
     meter: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
-struct ChartMeasureInfo {
+struct ChartTimingInfo {
     step_type: String,
     difficulty: String,
-    peak_nps: f64,
-    notes_per_measure: Vec<u32>,
-    nps_per_measure: Vec<f64>,
-    equally_spaced_per_measure: Vec<bool>,
+    timing: TimingSnapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -52,45 +63,173 @@ struct Failure {
     message: String,
 }
 
-const NPS_EPS: f64 = 1e-4;
+const EPS: f64 = 1e-3;
 
 fn approx_eq(a: f64, b: f64) -> bool {
-    (a - b).abs() <= NPS_EPS
+    (a - b).abs() <= EPS
 }
 
-fn format_len<T>(opt: Option<&[T]>) -> String {
-    opt.map_or_else(|| "-".to_string(), |v| v.len().to_string())
+fn timing_matches(expected: &GoldenTiming, actual: &TimingSnapshot) -> bool {
+    if !approx_eq(expected.beat0_offset_seconds, actual.beat0_offset_seconds) {
+        return false;
+    }
+    if !approx_eq(
+        expected.beat0_group_offset_seconds,
+        actual.beat0_group_offset_seconds,
+    ) {
+        return false;
+    }
+    if !compare_pairs(&expected.bpms, &actual.bpms) {
+        return false;
+    }
+    if !compare_pairs(&expected.stops, &actual.stops) {
+        return false;
+    }
+    if !compare_pairs(&expected.delays, &actual.delays) {
+        return false;
+    }
+    if !compare_pairs(&expected.warps, &actual.warps) {
+        return false;
+    }
+    if !compare_pairs(&expected.scrolls, &actual.scrolls) {
+        return false;
+    }
+    if !compare_pairs(&expected.fakes, &actual.fakes) {
+        return false;
+    }
+    if !compare_time_signatures(&expected.time_signatures, &actual.time_signatures) {
+        return false;
+    }
+    if !compare_labels(&expected.labels, &actual.labels) {
+        return false;
+    }
+    if !compare_tickcounts(&expected.tickcounts, &actual.tickcounts) {
+        return false;
+    }
+    if !compare_combos(&expected.combos, &actual.combos) {
+        return false;
+    }
+    if !compare_speeds(&expected.speeds, &actual.speeds) {
+        return false;
+    }
+
+    true
 }
 
-fn compute_chart_nps(
+fn compare_pairs(expected: &[(f64, f64)], actual: &[(f64, f64)]) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(e, a)| approx_eq(e.0, a.0) && approx_eq(e.1, a.1))
+}
+
+fn compare_time_signatures(expected: &[(f64, i32, i32)], actual: &[(f64, i32, i32)]) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(e, a)| approx_eq(e.0, a.0) && e.1 == a.1 && e.2 == a.2)
+}
+
+fn compare_labels(expected: &[(f64, String)], actual: &[(f64, String)]) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(e, a)| approx_eq(e.0, a.0) && e.1 == a.1)
+}
+
+fn compare_tickcounts(expected: &[(f64, i32)], actual: &[(f64, i32)]) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(e, a)| approx_eq(e.0, a.0) && e.1 == a.1)
+}
+
+fn compare_combos(expected: &[(f64, i32, i32)], actual: &[(f64, i32, i32)]) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(e, a)| approx_eq(e.0, a.0) && e.1 == a.1 && e.2 == a.2)
+}
+
+fn compare_speeds(expected: &[(f64, f64, f64, i32)], actual: &[(f64, f64, f64, i32)]) -> bool {
+    expected.len() == actual.len()
+        && expected.iter().zip(actual).all(|(e, a)| {
+            approx_eq(e.0, a.0) && approx_eq(e.1, a.1) && approx_eq(e.2, a.2) && e.3 == a.3
+        })
+}
+
+fn format_timing_counts(
+    bpms: usize,
+    stops: usize,
+    delays: usize,
+    warps: usize,
+    speeds: usize,
+    scrolls: usize,
+    time_signatures: usize,
+    labels: usize,
+    tickcounts: usize,
+    combos: usize,
+    fakes: usize,
+) -> String {
+    format!(
+        "bpms:{bpms} stops:{stops} delays:{delays} warps:{warps} speeds:{speeds} scrolls:{scrolls} time_sigs:{time_signatures} labels:{labels} tickcounts:{tickcounts} combos:{combos} fakes:{fakes}"
+    )
+}
+
+fn timing_counts_snapshot(timing: &TimingSnapshot) -> String {
+    format_timing_counts(
+        timing.bpms.len(),
+        timing.stops.len(),
+        timing.delays.len(),
+        timing.warps.len(),
+        timing.speeds.len(),
+        timing.scrolls.len(),
+        timing.time_signatures.len(),
+        timing.labels.len(),
+        timing.tickcounts.len(),
+        timing.combos.len(),
+        timing.fakes.len(),
+    )
+}
+
+fn timing_counts_expected(timing: &GoldenTiming) -> String {
+    format_timing_counts(
+        timing.bpms.len(),
+        timing.stops.len(),
+        timing.delays.len(),
+        timing.warps.len(),
+        timing.speeds.len(),
+        timing.scrolls.len(),
+        timing.time_signatures.len(),
+        timing.labels.len(),
+        timing.tickcounts.len(),
+        timing.combos.len(),
+        timing.fakes.len(),
+    )
+}
+
+fn compute_chart_timings(
     simfile_data: &[u8],
     extension: &str,
-) -> Result<Vec<ChartMeasureInfo>, String> {
-    let options = AnalysisOptions {
-        compute_tech_counts: false,
-        compute_pattern_counts: false,
-        ..AnalysisOptions::default()
-    };
-    let summary = analyze(simfile_data, extension, &options)?;
+) -> Result<Vec<ChartTimingInfo>, String> {
+    let summary = analyze(simfile_data, extension, &AnalysisOptions::default())?;
 
-    Ok(summary
-        .charts
-        .into_iter()
-        .map(|chart| {
-            let lanes = step_type_lanes(&chart.step_type_str);
-            ChartMeasureInfo {
-                step_type: chart.step_type_str,
-                difficulty: chart.difficulty_str,
-                peak_nps: chart.max_nps,
-                notes_per_measure: chart.measure_densities.iter().map(|&v| v as u32).collect(),
-                nps_per_measure: chart.measure_nps_vec,
-                equally_spaced_per_measure: measure_equally_spaced(
-                    &chart.minimized_note_data,
-                    lanes,
-                ),
-            }
-        })
-        .collect())
+    let mut results = Vec::new();
+    for chart in &summary.charts {
+        let timing = build_timing_snapshot(chart, &summary);
+        results.push(ChartTimingInfo {
+            step_type: chart.step_type_str.clone(),
+            difficulty: chart.difficulty_str.clone(),
+            timing,
+        });
+    }
+
+    Ok(results)
 }
 
 fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), String> {
@@ -124,8 +263,8 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
     let golden_charts: Vec<GoldenChart> = serde_json::from_slice(&json_bytes)
         .map_err(|e| format!("Failed to parse baseline JSON: {e}"))?;
 
-    let rssp_charts =
-        compute_chart_nps(&raw_bytes, extension).map_err(|e| format!("RSSP Parsing Error: {e}"))?;
+    let rssp_charts = compute_chart_timings(&raw_bytes, extension)
+        .map_err(|e| format!("RSSP Parsing Error: {e}"))?;
 
     let mut golden_map: HashMap<(String, String), Vec<GoldenChart>> = HashMap::new();
     for golden in golden_charts {
@@ -138,7 +277,7 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
         golden_map.entry(key).or_default().push(golden);
     }
 
-    let mut rssp_map: HashMap<(String, String), Vec<ChartMeasureInfo>> = HashMap::new();
+    let mut rssp_map: HashMap<(String, String), Vec<ChartTimingInfo>> = HashMap::new();
     for chart in rssp_charts {
         let step_type_lower = chart.step_type.to_ascii_lowercase();
         if step_type_lower != "dance-single" && step_type_lower != "dance-double" {
@@ -172,107 +311,49 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
                 .and_then(|entry| entry.meter)
                 .map_or_else(|| (idx + 1).to_string(), |meter| meter.to_string());
 
-            let expected_val = expected.map(|e| e.peak_nps);
-            let actual_val = actual.map(|a| a.peak_nps);
-            let peak_matches = match (expected_val, actual_val) {
-                (Some(exp), Some(act)) => approx_eq(exp, act),
+            let expected_timing = expected.and_then(|entry| entry.timing.as_ref());
+            let actual_timing = actual.map(|entry| &entry.timing);
+            let matches = match (expected_timing, actual_timing) {
+                (Some(exp), Some(act)) => timing_matches(exp, act),
                 _ => false,
             };
-            let notes_matches = match (expected, actual) {
-                (Some(exp), Some(act)) => exp.notes_per_measure == act.notes_per_measure,
-                _ => false,
-            };
-            let nps_matches = match (expected, actual) {
-                (Some(exp), Some(act)) => {
-                    exp.nps_per_measure.len() == act.nps_per_measure.len()
-                        && exp
-                            .nps_per_measure
-                            .iter()
-                            .zip(&act.nps_per_measure)
-                            .all(|(e, a)| approx_eq(*e, *a))
-                }
-                _ => false,
-            };
-            let spacing_matches = match (expected, actual) {
-                (Some(exp), Some(act)) => {
-                    exp.equally_spaced_per_measure == act.equally_spaced_per_measure
-                }
-                _ => false,
-            };
-            let status = if peak_matches && notes_matches && nps_matches && spacing_matches {
-                "....ok"
-            } else {
-                "....MISMATCH"
-            };
+            let status = if matches { "....ok" } else { "....MISMATCH" };
 
             println!(
-                "  {} {} [{}]: peak_nps: {} -> {} | notes_per_measure len {} -> {} | nps_per_measure len {} -> {} | equally_spaced len {} -> {} {}",
+                "  {} {} [{}]: timing {} -> {} {}",
                 step_type,
                 difficulty,
                 meter_label,
-                expected_val.map_or_else(|| "-".to_string(), |v| format!("{v:.5}")),
-                actual_val.map_or_else(|| "-".to_string(), |v| format!("{v:.5}")),
-                format_len(expected.map(|e| e.notes_per_measure.as_slice())),
-                format_len(actual.map(|a| a.notes_per_measure.as_slice())),
-                format_len(expected.map(|e| e.nps_per_measure.as_slice())),
-                format_len(actual.map(|a| a.nps_per_measure.as_slice())),
-                format_len(expected.map(|e| e.equally_spaced_per_measure.as_slice())),
-                format_len(actual.map(|a| a.equally_spaced_per_measure.as_slice())),
+                expected_timing.map_or_else(|| "-".to_string(), timing_counts_expected),
+                actual_timing.map_or_else(|| "-".to_string(), timing_counts_snapshot),
                 status
             );
         }
 
         let matches = expected_entries.len() == actual_entries.len()
-            && expected_entries.iter().zip(&actual_entries).all(|(e, a)| {
-                approx_eq(e.peak_nps, a.peak_nps)
-                    && e.notes_per_measure == a.notes_per_measure
-                    && e.nps_per_measure.len() == a.nps_per_measure.len()
-                    && e.nps_per_measure
-                        .iter()
-                        .zip(&a.nps_per_measure)
-                        .all(|(exp, act)| approx_eq(*exp, *act))
-                    && e.equally_spaced_per_measure == a.equally_spaced_per_measure
-            });
+            && expected_entries
+                .iter()
+                .zip(&actual_entries)
+                .all(|(expected, actual)| {
+                    let Some(expected_timing) = expected.timing.as_ref() else {
+                        return false;
+                    };
+                    timing_matches(expected_timing, &actual.timing)
+                });
         if !matches {
-            let expected_values: Vec<f64> = expected_entries.iter().map(|e| e.peak_nps).collect();
-            let actual_values: Vec<f64> = actual_entries.iter().map(|a| a.peak_nps).collect();
-            let expected_notes: Vec<Vec<u32>> = expected_entries
+            let expected_values: Vec<&GoldenTiming> = expected_entries
                 .iter()
-                .map(|e| e.notes_per_measure.clone())
+                .filter_map(|e| e.timing.as_ref())
                 .collect();
-            let actual_notes: Vec<Vec<u32>> = actual_entries
-                .iter()
-                .map(|a| a.notes_per_measure.clone())
-                .collect();
-            let expected_nps: Vec<Vec<f64>> = expected_entries
-                .iter()
-                .map(|e| e.nps_per_measure.clone())
-                .collect();
-            let actual_nps: Vec<Vec<f64>> = actual_entries
-                .iter()
-                .map(|a| a.nps_per_measure.clone())
-                .collect();
-            let expected_spaced: Vec<Vec<bool>> = expected_entries
-                .iter()
-                .map(|e| e.equally_spaced_per_measure.clone())
-                .collect();
-            let actual_spaced: Vec<Vec<bool>> = actual_entries
-                .iter()
-                .map(|a| a.equally_spaced_per_measure.clone())
-                .collect();
+            let actual_values: Vec<&TimingSnapshot> =
+                actual_entries.iter().map(|a| &a.timing).collect();
             return Err(format!(
-                "\n\nMISMATCH DETECTED\nFile: {}\nChart: {} {}\nRSSP peak_nps:   {:?}\nGolden peak_nps: {:?}\nRSSP notes_per_measure:   {:?}\nGolden notes_per_measure: {:?}\nRSSP nps_per_measure:     {:?}\nGolden nps_per_measure:   {:?}\nRSSP equally_spaced_per_measure:   {:?}\nGolden equally_spaced_per_measure: {:?}\n",
+                "\n\nMISMATCH DETECTED\nFile: {}\nChart: {} {}\nRSSP timing:   {:?}\nGolden timing: {:?}\n",
                 path.display(),
                 step_type,
                 difficulty,
                 actual_values,
-                expected_values,
-                actual_notes,
-                expected_notes,
-                actual_nps,
-                expected_nps,
-                actual_spaced,
-                expected_spaced
+                expected_values
             ));
         }
     }
@@ -283,7 +364,7 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
 fn main() {
     let args = Arguments::from_args();
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = parity_harness::rssp_dir();
     let packs_dir = manifest_dir.join("tests/data/packs");
     let baseline_dir = manifest_dir.join("tests/data/baseline");
 
@@ -407,7 +488,7 @@ fn main() {
             }
             println!();
             println!(
-                "rerun: cargo test --test nps_parity -- --exact {:?}",
+                "rerun: cargo test --manifest-path tools/Cargo.toml --test timing_parity -- --exact {:?}",
                 failure.name
             );
         }

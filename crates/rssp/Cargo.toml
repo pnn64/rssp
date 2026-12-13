@@ -2,6 +2,7 @@
 name = "rssp"
 version.workspace = true
 edition = "2024"
+autobenches = false
 authors = ["Patrik Nilsson <perfecttaste@pm.me>"]
 description = "A high-performance simfile parser for StepMania."
 repository = "https://github.com/pnn64/rssp"
@@ -10,108 +11,6 @@ keywords = ["stepmania", "simfile", "parser", "rust", "rssp"]
 
 [dependencies]
 rssp-core = { workspace = true }
-
-[dev-dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
-walkdir = "2.5.0"
-md5 = "0.8.1"
-libtest-mimic = "0.8.2"
-zstd = "0.14.3"
-criterion = "0.8.2"
-pretty_assertions = "1.4.1"
-ctrlc = "3.5.2"
-tokio = { version = "1.54.0", features = ["rt"] }
-
-[[test]]
-name = "hash_parity"
-path = "tests/hash_parity.rs"
-harness = false
-
-[[test]]
-name = "bpm_parity"
-path = "tests/bpm_parity.rs"
-harness = false
-
-[[test]]
-name = "metadata_parity"
-path = "tests/metadata_parity.rs"
-harness = false
-
-[[test]]
-name = "step_counts_parity"
-path = "tests/step_counts_parity.rs"
-harness = false
-
-[[test]]
-name = "duration_parity"
-path = "tests/duration_parity.rs"
-harness = false
-
-[[test]]
-name = "nps_parity"
-path = "tests/nps_parity.rs"
-harness = false
-
-[[test]]
-name = "tech_counts_parity"
-path = "tests/tech_counts_parity.rs"
-harness = false
-
-[[test]]
-name = "note_annotations_parity"
-path = "tests/note_annotations_parity.rs"
-harness = false
-
-[[test]]
-name = "timing_parity"
-path = "tests/timing_parity.rs"
-harness = false
-
-[[test]]
-name = "breakdown_parity"
-path = "tests/breakdown_parity.rs"
-harness = false
-
-[[test]]
-name = "rssp_unique_parity"
-path = "tests/rssp_unique_parity.rs"
-harness = false
-
-[[test]]
-name = "all_parity"
-path = "tests/all_parity.rs"
-harness = false
-
-[[test]]
-name = "fast_all_parity"
-path = "tests/fast_all_parity.rs"
-harness = false
-
-[[test]]
-name = "serialize_parity"
-path = "tests/serialize_parity.rs"
-harness = false
-
-[[bench]]
-name = "throughput_perf"
-harness = false
-
-[[bench]]
-name = "allocation_perf"
-harness = false
-
-[[bench]]
-name = "nps_perf"
-harness = false
-
-[[bench]]
-name = "scan_perf"
-harness = false
-
-[[bench]]
-name = "hotpath_perf"
-harness = false
 
 [lints.clippy]
 pedantic = "warn"

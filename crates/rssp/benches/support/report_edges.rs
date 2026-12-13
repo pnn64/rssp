@@ -42,21 +42,6 @@ fn course_report_edges() {
     ] {
         let mut expected = Vec::new();
         super::write_course_reports(&course, mode, &mut expected).expect("Vec write");
-        if matches!(mode, super::OutputMode::JSON) {
-            let json: serde_json::Value = serde_json::from_slice(&expected).expect("valid JSON");
-            assert_eq!(json["course"], course.course);
-            assert_eq!(json["course_difficulty"], course.course_difficulty);
-            assert_eq!(json["step_type"], course.step_type);
-            assert!(json["chart"]["pattern_counts"].is_object());
-            assert!(json["chart"]["tech_counts"].is_object());
-            assert_eq!(
-                json["chart"]["timing"]["bpms"]
-                    .as_array()
-                    .expect("BPM array")
-                    .len(),
-                2
-            );
-        }
         for limit in [0, 1, 32, expected.len() / 2, expected.len() - 1] {
             let mut writer = Limited {
                 output: Vec::new(),

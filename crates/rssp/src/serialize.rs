@@ -617,7 +617,6 @@ fn serialize_ssc_chart(out: &mut dyn io::Write, chart: &crate::ChartSummary) -> 
 #[cfg(test)]
 #[allow(clippy::too_many_lines)]
 mod tests {
-    use pretty_assertions::assert_eq;
     use rssp_core::timing::TimingSegments;
     use std::io;
     use std::sync::Arc;

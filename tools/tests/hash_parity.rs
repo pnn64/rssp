@@ -30,7 +30,7 @@ fn main() {
     let args = Arguments::from_args();
 
     // 1. Setup paths
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = parity_harness::rssp_dir();
     // Assuming the data submodule is mounted at 'tests/data'
     let packs_dir = manifest_dir.join("tests/data/packs");
     let baseline_dir = manifest_dir.join("tests/data/baseline");
@@ -164,7 +164,7 @@ fn main() {
             }
             println!();
             println!(
-                "rerun: cargo test --test hash_parity -- --exact {:?}",
+                "rerun: cargo test --manifest-path tools/Cargo.toml --test hash_parity -- --exact {:?}",
                 failure.name
             );
         }

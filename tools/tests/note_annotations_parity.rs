@@ -21,11 +21,11 @@
 //! skipped, so this test stays green until the harness baselines are
 //! regenerated with annotation data.
 //!
-//! Corpus + baseline locations default to `tests/data/{packs,baseline}` but can
+//! Corpus + baseline locations default to `crates/rssp/tests/data/{packs,baseline}` but can
 //! be overridden so you can point at any song library, e.g.:
 //!   RSSP_PARITY_PACKS_DIR=D:/github/deadsync-0/target/local/songs \
 //!   `RSSP_PARITY_BASELINE_DIR=D:/path/to/baselines` \
-//!   cargo test --test `note_annotations_parity`
+//!   cargo test --manifest-path tools/Cargo.toml --test `note_annotations_parity`
 
 use std::collections::HashMap;
 use std::fs;
@@ -395,7 +395,7 @@ fn resolve_dir(env_key: &str, default: PathBuf) -> PathBuf {
 fn main() {
     let args = Arguments::from_args();
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = parity_harness::rssp_dir();
     let packs_dir = resolve_dir(
         "RSSP_PARITY_PACKS_DIR",
         manifest_dir.join("tests/data/packs"),
@@ -521,7 +521,7 @@ fn main() {
             }
             println!();
             println!(
-                "rerun: cargo test --test note_annotations_parity -- --exact {:?}",
+                "rerun: cargo test --manifest-path tools/Cargo.toml --test note_annotations_parity -- --exact {:?}",
                 failure.name
             );
         }

@@ -776,7 +776,7 @@ fn main() {
 
     let args = Arguments::from_args();
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = parity_harness::rssp_dir();
     let packs_dir = manifest_dir.join("tests/data/packs");
 
     if !packs_dir.exists() {
@@ -906,7 +906,7 @@ fn main() {
             }
             println!();
             println!(
-                "rerun: cargo test --test serialize_parity -- --exact {:?}",
+                "rerun: cargo test --manifest-path tools/Cargo.toml --test serialize_parity -- --exact {:?}",
                 failure.name
             );
         }

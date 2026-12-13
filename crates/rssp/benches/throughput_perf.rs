@@ -123,7 +123,7 @@ fn load_fixture_corpus(manifest_dir: &Path) -> Vec<SimInput> {
 }
 
 fn load_corpus() -> Vec<SimInput> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/rssp");
 
     if env_bool("RSSP_BENCH_USE_PACKS", true) {
         let packs_dir = manifest_dir.join("tests/data/packs");

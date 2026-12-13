@@ -495,7 +495,7 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
 fn main() {
     let args = Arguments::from_args();
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = parity_harness::rssp_dir();
     let packs_dir = manifest_dir.join("tests/data/packs");
     let baseline_dir = manifest_dir.join("tests/data/baseline");
 
@@ -619,7 +619,7 @@ fn main() {
             }
             println!();
             println!(
-                "rerun: cargo test --test metadata_parity -- --exact {:?}",
+                "rerun: cargo test --manifest-path tools/Cargo.toml --test metadata_parity -- --exact {:?}",
                 failure.name
             );
         }

@@ -50,6 +50,7 @@ jobs:
         
     - name: Run Tests
       shell: bash
+      working-directory: tools
       run: |
         set -euo pipefail
         PARITY_LOG="$RUNNER_TEMP/parity_output.txt"

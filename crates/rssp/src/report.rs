@@ -3627,17 +3627,28 @@ mod tests {
     #[test]
     fn json_string_bytes() {
         let controls: String = (0..32).map(char::from).collect();
-        for value in [
-            "",
-            "plain",
-            "日本語 é \u{7f}",
-            "\"\\\n\r\t\u{8}\u{c}",
-            "long clean prefix ends with \"",
-            controls.as_str(),
+        for (value, expected) in [
+            ("", r#""""#),
+            ("plain", r#""plain""#),
+            ("日本語 é \u{7f}", "\"日本語 é \u{7f}\""),
+            ("\"\\\n\r\t\u{8}\u{c}", r#""\"\\\n\r\t\b\f""#),
+            (
+                "long clean prefix ends with \"",
+                r#""long clean prefix ends with \"""#,
+            ),
+            (
+                controls.as_str(),
+                concat!(
+                    r#""\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007"#,
+                    r"\b\t\n\u000b\f\r\u000e\u000f",
+                    r"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017",
+                    r#"\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f""#,
+                ),
+            ),
         ] {
             let mut actual = Vec::new();
             super::write_json_string(&mut actual, value).expect("Vec write");
-            assert_eq!(actual, serde_json::to_vec(value).expect("string JSON"));
+            assert_eq!(actual, expected.as_bytes());
         }
     }
 
@@ -3696,7 +3707,7 @@ mod tests {
     #[test]
     fn json_partial_errors() {
         let value = "é prefix \" slash \\ \n \u{1} end";
-        let expected = serde_json::to_vec(value).expect("string JSON");
+        let expected = r#""é prefix \" slash \\ \n \u0001 end""#.as_bytes();
         for limit in 0..=expected.len() {
             let mut writer = PartialWriter {
                 bytes: Vec::new(),
@@ -3793,8 +3804,11 @@ mod tests {
         }];
         let mut output = Vec::new();
         super::write_json_pattern_counts(&mut output, &summary.charts[0], 0).expect("Vec write");
-        let parsed: serde_json::Value = serde_json::from_slice(&output).expect("valid JSON");
-        assert_eq!(parsed["custom_patterns"][name], 7);
+        let expected = r#"  "custom_patterns": {
+    "é \" \\ \n \u0001": 7
+  }
+}"#;
+        assert!(output.ends_with(expected.as_bytes()));
     }
 
     #[test]

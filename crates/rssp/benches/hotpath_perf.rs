@@ -719,7 +719,8 @@ fn nps_stats_cases(iters: usize) {
 // Keep explicit corpus fields together so the original/final comparison is auditable.
 #[allow(clippy::too_many_lines)]
 fn verify_corpus() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/packs");
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/rssp/tests/data/packs");
     let mut files: Vec<_> = walkdir::WalkDir::new(&root)
         .into_iter()
         .map(|entry| entry.expect("read corpus"))

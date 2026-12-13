@@ -10,50 +10,41 @@ use libtest_mimic::Arguments;
 use serde::Deserialize;
 use walkdir::WalkDir;
 
-use rssp::{AnalysisOptions, analyze};
+use rssp::{AnalysisOptions, analyze, normalize_difficulty_label};
 
 #[path = "support/parity.rs"]
 mod parity_harness;
+
+#[derive(Debug, Deserialize)]
+struct GoldenTechCounts {
+    crossovers: u32,
+    footswitches: u32,
+    sideswitches: u32,
+    jacks: u32,
+    brackets: u32,
+    doublesteps: u32,
+}
 
 #[derive(Debug, Deserialize)]
 struct GoldenChart {
     difficulty: String,
     #[serde(rename = "steps_type")]
     step_type: String,
-    holds: u32,
-    mines: u32,
-    rolls: u32,
-    notes: u32,
-    lifts: u32,
-    fakes: u32,
-    jumps: u32,
-    hands: u32,
-    total_steps: u32,
-    #[serde(default)]
-    taps_and_holds: Option<u32>,
+    tech_counts: Option<GoldenTechCounts>,
     #[serde(default)]
     meter: Option<u32>,
 }
 
-impl GoldenChart {
-    fn expected_total_steps(&self) -> u32 {
-        self.taps_and_holds.unwrap_or(self.total_steps)
-    }
-}
-
 #[derive(Debug, Clone)]
-struct ChartStepCounts {
+struct ChartTechCounts {
     step_type: String,
     difficulty: String,
-    holds: u32,
-    mines: u32,
-    rolls: u32,
-    notes: u32,
-    lifts: u32,
-    fakes: u32,
-    jumps: u32,
-    hands: u32,
-    total_steps: u32,
+    crossovers: u32,
+    footswitches: u32,
+    sideswitches: u32,
+    jacks: u32,
+    brackets: u32,
+    doublesteps: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -69,33 +60,40 @@ struct Failure {
     message: String,
 }
 
-fn format_count(value: Option<u32>) -> String {
-    value.map_or_else(|| "-".to_string(), |v| v.to_string())
+fn normalize_step_type(raw: &str) -> String {
+    raw.trim().replace('_', "-").to_ascii_lowercase()
 }
 
-fn compute_chart_step_counts(
+fn chart_key(step_type: &str, difficulty: &str) -> Option<(String, String)> {
+    let step_type = normalize_step_type(step_type);
+    if step_type != "dance-single" && step_type != "dance-double" {
+        return None;
+    }
+    let difficulty = normalize_difficulty_label(difficulty).to_ascii_lowercase();
+    Some((step_type, difficulty))
+}
+
+fn compute_chart_tech_counts(
     simfile_data: &[u8],
     extension: &str,
-) -> Result<Vec<ChartStepCounts>, String> {
+) -> Result<Vec<ChartTechCounts>, String> {
     let options = AnalysisOptions {
-        compute_tech_counts: false,
+        mono_threshold: 6,
         ..AnalysisOptions::default()
     };
     let summary = analyze(simfile_data, extension, &options)?;
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(summary.charts.len());
     for chart in summary.charts {
-        results.push(ChartStepCounts {
+        let counts = chart.tech_counts;
+        results.push(ChartTechCounts {
             step_type: chart.step_type_str,
             difficulty: chart.difficulty_str,
-            holds: chart.stats.holds,
-            mines: chart.stats.mines,
-            rolls: chart.stats.rolls,
-            notes: chart.stats.total_arrows,
-            lifts: chart.stats.lifts,
-            fakes: chart.stats.fakes,
-            jumps: chart.stats.jumps,
-            hands: chart.stats.hands,
-            total_steps: chart.stats.total_steps,
+            crossovers: counts.crossovers,
+            footswitches: counts.footswitches,
+            sideswitches: counts.sideswitches,
+            jacks: counts.jacks,
+            brackets: counts.brackets,
+            doublesteps: counts.doublesteps,
         });
     }
     Ok(results)
@@ -132,27 +130,22 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
     let golden_charts: Vec<GoldenChart> = serde_json::from_slice(&json_bytes)
         .map_err(|e| format!("Failed to parse baseline JSON: {e}"))?;
 
-    let rssp_charts = compute_chart_step_counts(&raw_bytes, extension)
+    let rssp_charts = compute_chart_tech_counts(&raw_bytes, extension)
         .map_err(|e| format!("RSSP Parsing Error: {e}"))?;
 
     let mut golden_map: HashMap<(String, String), Vec<GoldenChart>> = HashMap::new();
     for golden in golden_charts {
-        let step_type_lower = golden.step_type.to_ascii_lowercase();
-        if step_type_lower != "dance-single" && step_type_lower != "dance-double" {
+        let Some(key) = chart_key(&golden.step_type, &golden.difficulty) else {
             continue;
-        }
-        let difficulty = rssp::normalize_difficulty_label(&golden.difficulty);
-        let key = (step_type_lower, difficulty.to_ascii_lowercase());
+        };
         golden_map.entry(key).or_default().push(golden);
     }
 
-    let mut rssp_map: HashMap<(String, String), Vec<ChartStepCounts>> = HashMap::new();
+    let mut rssp_map: HashMap<(String, String), Vec<ChartTechCounts>> = HashMap::new();
     for chart in rssp_charts {
-        let step_type_lower = chart.step_type.to_ascii_lowercase();
-        if step_type_lower != "dance-single" && step_type_lower != "dance-double" {
+        let Some(key) = chart_key(&chart.step_type, &chart.difficulty) else {
             continue;
-        }
-        let key = (step_type_lower, chart.difficulty.to_ascii_lowercase());
+        };
         rssp_map.entry(key).or_default().push(chart);
     }
 
@@ -180,102 +173,112 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
                 .and_then(|entry| entry.meter)
                 .map_or_else(|| (idx + 1).to_string(), |meter| meter.to_string());
 
-            let mut all_match = true;
-            let mut field = |label: &str, expected: Option<u32>, actual: Option<u32>| -> String {
-                let status = if expected.is_some() && expected == actual {
-                    "ok"
-                } else {
-                    all_match = false;
-                    "MISMATCH"
-                };
-                format!(
-                    "{} {} -> {} {}",
-                    label,
-                    format_count(expected),
-                    format_count(actual),
-                    status
-                )
-            };
+            let expected_counts = expected
+                .and_then(|entry| entry.tech_counts.as_ref())
+                .ok_or_else(|| {
+                    format!(
+                        "\n\nMISSING BASELINE TECH COUNTS\nFile: {}\nChart: {} {}\n",
+                        path.display(),
+                        step_type,
+                        difficulty
+                    )
+                })?;
 
-            let holds = field("holds", expected.map(|e| e.holds), actual.map(|a| a.holds));
-            let mines = field("mines", expected.map(|e| e.mines), actual.map(|a| a.mines));
-            let rolls = field("rolls", expected.map(|e| e.rolls), actual.map(|a| a.rolls));
-            let notes = field("notes", expected.map(|e| e.notes), actual.map(|a| a.notes));
-            let lifts = field("lifts", expected.map(|e| e.lifts), actual.map(|a| a.lifts));
-            let fakes = field("fakes", expected.map(|e| e.fakes), actual.map(|a| a.fakes));
-            let jumps = field("jumps", expected.map(|e| e.jumps), actual.map(|a| a.jumps));
-            let hands = field("hands", expected.map(|e| e.hands), actual.map(|a| a.hands));
-            let total_steps = field(
-                "total_steps",
-                expected.map(GoldenChart::expected_total_steps),
-                actual.map(|a| a.total_steps),
-            );
+            let matches = actual.is_some()
+                && expected_counts.crossovers == actual.map_or(0, |a| a.crossovers)
+                && expected_counts.footswitches == actual.map_or(0, |a| a.footswitches)
+                && expected_counts.sideswitches == actual.map_or(0, |a| a.sideswitches)
+                && expected_counts.jacks == actual.map_or(0, |a| a.jacks)
+                && expected_counts.brackets == actual.map_or(0, |a| a.brackets)
+                && expected_counts.doublesteps == actual.map_or(0, |a| a.doublesteps);
 
-            let status = if all_match { "....ok" } else { "....MISMATCH" };
+            let status = if matches { "....ok" } else { "....MISMATCH" };
 
             println!(
-                "  {step_type} {difficulty} [{meter_label}]: {holds} | {mines} | {rolls} | {notes} | {lifts} | {fakes} | {jumps} | {hands} | {total_steps} {status}"
+                "  {} {} [{}]: crossovers {}->{} | footswitches {}->{} | sideswitches {}->{} | jacks {}->{} | brackets {}->{} | doublesteps {}->{} {}",
+                step_type,
+                difficulty,
+                meter_label,
+                expected_counts.crossovers,
+                actual.map_or(0, |a| a.crossovers),
+                expected_counts.footswitches,
+                actual.map_or(0, |a| a.footswitches),
+                expected_counts.sideswitches,
+                actual.map_or(0, |a| a.sideswitches),
+                expected_counts.jacks,
+                actual.map_or(0, |a| a.jacks),
+                expected_counts.brackets,
+                actual.map_or(0, |a| a.brackets),
+                expected_counts.doublesteps,
+                actual.map_or(0, |a| a.doublesteps),
+                status
             );
         }
 
         let matches = expected_entries.len() == actual_entries.len()
             && expected_entries.iter().zip(&actual_entries).all(|(e, a)| {
-                e.holds == a.holds
-                    && e.mines == a.mines
-                    && e.rolls == a.rolls
-                    && e.notes == a.notes
-                    && e.lifts == a.lifts
-                    && e.fakes == a.fakes
-                    && e.jumps == a.jumps
-                    && e.hands == a.hands
-                    && e.expected_total_steps() == a.total_steps
+                let Some(ref counts) = e.tech_counts else {
+                    return false;
+                };
+                counts.crossovers == a.crossovers
+                    && counts.footswitches == a.footswitches
+                    && counts.sideswitches == a.sideswitches
+                    && counts.jacks == a.jacks
+                    && counts.brackets == a.brackets
+                    && counts.doublesteps == a.doublesteps
             });
         if !matches {
-            let expected_notes: Vec<u32> = expected_entries.iter().map(|e| e.notes).collect();
-            let actual_notes: Vec<u32> = actual_entries.iter().map(|a| a.notes).collect();
-            let expected_steps: Vec<u32> = expected_entries
+            let expected_crossovers: Vec<u32> = expected_entries
                 .iter()
-                .map(GoldenChart::expected_total_steps)
+                .filter_map(|e| e.tech_counts.as_ref().map(|c| c.crossovers))
                 .collect();
-            let actual_steps: Vec<u32> = actual_entries.iter().map(|a| a.total_steps).collect();
-            let expected_holds: Vec<u32> = expected_entries.iter().map(|e| e.holds).collect();
-            let actual_holds: Vec<u32> = actual_entries.iter().map(|a| a.holds).collect();
-            let expected_mines: Vec<u32> = expected_entries.iter().map(|e| e.mines).collect();
-            let actual_mines: Vec<u32> = actual_entries.iter().map(|a| a.mines).collect();
-            let expected_rolls: Vec<u32> = expected_entries.iter().map(|e| e.rolls).collect();
-            let actual_rolls: Vec<u32> = actual_entries.iter().map(|a| a.rolls).collect();
-            let expected_lifts: Vec<u32> = expected_entries.iter().map(|e| e.lifts).collect();
-            let actual_lifts: Vec<u32> = actual_entries.iter().map(|a| a.lifts).collect();
-            let expected_fakes: Vec<u32> = expected_entries.iter().map(|e| e.fakes).collect();
-            let actual_fakes: Vec<u32> = actual_entries.iter().map(|a| a.fakes).collect();
-            let expected_jumps: Vec<u32> = expected_entries.iter().map(|e| e.jumps).collect();
-            let actual_jumps: Vec<u32> = actual_entries.iter().map(|a| a.jumps).collect();
-            let expected_hands: Vec<u32> = expected_entries.iter().map(|e| e.hands).collect();
-            let actual_hands: Vec<u32> = actual_entries.iter().map(|a| a.hands).collect();
+            let actual_crossovers: Vec<u32> = actual_entries.iter().map(|a| a.crossovers).collect();
+            let expected_footswitches: Vec<u32> = expected_entries
+                .iter()
+                .filter_map(|e| e.tech_counts.as_ref().map(|c| c.footswitches))
+                .collect();
+            let actual_footswitches: Vec<u32> =
+                actual_entries.iter().map(|a| a.footswitches).collect();
+            let expected_sideswitches: Vec<u32> = expected_entries
+                .iter()
+                .filter_map(|e| e.tech_counts.as_ref().map(|c| c.sideswitches))
+                .collect();
+            let actual_sideswitches: Vec<u32> =
+                actual_entries.iter().map(|a| a.sideswitches).collect();
+            let expected_jacks: Vec<u32> = expected_entries
+                .iter()
+                .filter_map(|e| e.tech_counts.as_ref().map(|c| c.jacks))
+                .collect();
+            let actual_jacks: Vec<u32> = actual_entries.iter().map(|a| a.jacks).collect();
+            let expected_brackets: Vec<u32> = expected_entries
+                .iter()
+                .filter_map(|e| e.tech_counts.as_ref().map(|c| c.brackets))
+                .collect();
+            let actual_brackets: Vec<u32> = actual_entries.iter().map(|a| a.brackets).collect();
+            let expected_doublesteps: Vec<u32> = expected_entries
+                .iter()
+                .filter_map(|e| e.tech_counts.as_ref().map(|c| c.doublesteps))
+                .collect();
+            let actual_doublesteps: Vec<u32> =
+                actual_entries.iter().map(|a| a.doublesteps).collect();
 
             return Err(format!(
-                "\n\nMISMATCH DETECTED\nFile: {}\nChart: {} {}\nRSSP notes:      {:?}\nGolden notes:    {:?}\nRSSP total_steps: {:?}\nGolden total_steps: {:?}\nRSSP holds:      {:?}\nGolden holds:    {:?}\nRSSP mines:      {:?}\nGolden mines:    {:?}\nRSSP rolls:      {:?}\nGolden rolls:    {:?}\nRSSP lifts:      {:?}\nGolden lifts:    {:?}\nRSSP fakes:      {:?}\nGolden fakes:    {:?}\nRSSP jumps:      {:?}\nGolden jumps:    {:?}\nRSSP hands:      {:?}\nGolden hands:    {:?}\n",
+                "\n\nMISMATCH DETECTED\nFile: {}\nChart: {} {}\nRSSP crossovers:   {:?}\nGolden crossovers: {:?}\nRSSP footswitches:  {:?}\nGolden footswitches: {:?}\nRSSP sideswitches:  {:?}\nGolden sideswitches: {:?}\nRSSP jacks:         {:?}\nGolden jacks:       {:?}\nRSSP brackets:      {:?}\nGolden brackets:    {:?}\nRSSP doublesteps:   {:?}\nGolden doublesteps: {:?}\n",
                 path.display(),
                 step_type,
                 difficulty,
-                actual_notes,
-                expected_notes,
-                actual_steps,
-                expected_steps,
-                actual_holds,
-                expected_holds,
-                actual_mines,
-                expected_mines,
-                actual_rolls,
-                expected_rolls,
-                actual_lifts,
-                expected_lifts,
-                actual_fakes,
-                expected_fakes,
-                actual_jumps,
-                expected_jumps,
-                actual_hands,
-                expected_hands
+                actual_crossovers,
+                expected_crossovers,
+                actual_footswitches,
+                expected_footswitches,
+                actual_sideswitches,
+                expected_sideswitches,
+                actual_jacks,
+                expected_jacks,
+                actual_brackets,
+                expected_brackets,
+                actual_doublesteps,
+                expected_doublesteps
             ));
         }
     }
@@ -286,7 +289,7 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
 fn main() {
     let args = Arguments::from_args();
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = parity_harness::rssp_dir();
     let packs_dir = manifest_dir.join("tests/data/packs");
     let baseline_dir = manifest_dir.join("tests/data/baseline");
 
@@ -410,7 +413,7 @@ fn main() {
             }
             println!();
             println!(
-                "rerun: cargo test --test step_counts_parity -- --exact {:?}",
+                "rerun: cargo test --manifest-path tools/Cargo.toml --test tech_counts_parity -- --exact {:?}",
                 failure.name
             );
         }

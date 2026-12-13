@@ -1,5 +1,5 @@
-// Corpus parity checks and timing diagnostics intentionally stay linear.
-#![allow(clippy::too_many_arguments, clippy::too_many_lines)]
+// Corpus parity checks stay linear so each mismatch retains its full context.
+#![allow(clippy::too_many_lines)]
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,44 +10,20 @@ use libtest_mimic::Arguments;
 use serde::Deserialize;
 use walkdir::WalkDir;
 
-use rssp::report::{TimingSnapshot, build_timing_snapshot};
-use rssp::{AnalysisOptions, analyze};
+use rssp::math::round_sig_figs_itg;
+use rssp::{ChartDuration, TimingOffsets, compute_chart_durations};
 
 #[path = "support/parity.rs"]
 mod parity_harness;
-
-#[derive(Debug, Deserialize)]
-struct GoldenTiming {
-    beat0_offset_seconds: f64,
-    beat0_group_offset_seconds: f64,
-    bpms: Vec<(f64, f64)>,
-    stops: Vec<(f64, f64)>,
-    delays: Vec<(f64, f64)>,
-    time_signatures: Vec<(f64, i32, i32)>,
-    warps: Vec<(f64, f64)>,
-    labels: Vec<(f64, String)>,
-    tickcounts: Vec<(f64, i32)>,
-    combos: Vec<(f64, i32, i32)>,
-    speeds: Vec<(f64, f64, f64, i32)>,
-    scrolls: Vec<(f64, f64)>,
-    fakes: Vec<(f64, f64)>,
-}
 
 #[derive(Debug, Deserialize)]
 struct GoldenChart {
     difficulty: String,
     #[serde(rename = "steps_type")]
     step_type: String,
-    timing: Option<GoldenTiming>,
+    duration_seconds: f64,
     #[serde(default)]
     meter: Option<u32>,
-}
-
-#[derive(Debug, Clone)]
-struct ChartTimingInfo {
-    step_type: String,
-    difficulty: String,
-    timing: TimingSnapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -61,175 +37,6 @@ struct TestCase {
 struct Failure {
     name: String,
     message: String,
-}
-
-const EPS: f64 = 1e-3;
-
-fn approx_eq(a: f64, b: f64) -> bool {
-    (a - b).abs() <= EPS
-}
-
-fn timing_matches(expected: &GoldenTiming, actual: &TimingSnapshot) -> bool {
-    if !approx_eq(expected.beat0_offset_seconds, actual.beat0_offset_seconds) {
-        return false;
-    }
-    if !approx_eq(
-        expected.beat0_group_offset_seconds,
-        actual.beat0_group_offset_seconds,
-    ) {
-        return false;
-    }
-    if !compare_pairs(&expected.bpms, &actual.bpms) {
-        return false;
-    }
-    if !compare_pairs(&expected.stops, &actual.stops) {
-        return false;
-    }
-    if !compare_pairs(&expected.delays, &actual.delays) {
-        return false;
-    }
-    if !compare_pairs(&expected.warps, &actual.warps) {
-        return false;
-    }
-    if !compare_pairs(&expected.scrolls, &actual.scrolls) {
-        return false;
-    }
-    if !compare_pairs(&expected.fakes, &actual.fakes) {
-        return false;
-    }
-    if !compare_time_signatures(&expected.time_signatures, &actual.time_signatures) {
-        return false;
-    }
-    if !compare_labels(&expected.labels, &actual.labels) {
-        return false;
-    }
-    if !compare_tickcounts(&expected.tickcounts, &actual.tickcounts) {
-        return false;
-    }
-    if !compare_combos(&expected.combos, &actual.combos) {
-        return false;
-    }
-    if !compare_speeds(&expected.speeds, &actual.speeds) {
-        return false;
-    }
-
-    true
-}
-
-fn compare_pairs(expected: &[(f64, f64)], actual: &[(f64, f64)]) -> bool {
-    expected.len() == actual.len()
-        && expected
-            .iter()
-            .zip(actual)
-            .all(|(e, a)| approx_eq(e.0, a.0) && approx_eq(e.1, a.1))
-}
-
-fn compare_time_signatures(expected: &[(f64, i32, i32)], actual: &[(f64, i32, i32)]) -> bool {
-    expected.len() == actual.len()
-        && expected
-            .iter()
-            .zip(actual)
-            .all(|(e, a)| approx_eq(e.0, a.0) && e.1 == a.1 && e.2 == a.2)
-}
-
-fn compare_labels(expected: &[(f64, String)], actual: &[(f64, String)]) -> bool {
-    expected.len() == actual.len()
-        && expected
-            .iter()
-            .zip(actual)
-            .all(|(e, a)| approx_eq(e.0, a.0) && e.1 == a.1)
-}
-
-fn compare_tickcounts(expected: &[(f64, i32)], actual: &[(f64, i32)]) -> bool {
-    expected.len() == actual.len()
-        && expected
-            .iter()
-            .zip(actual)
-            .all(|(e, a)| approx_eq(e.0, a.0) && e.1 == a.1)
-}
-
-fn compare_combos(expected: &[(f64, i32, i32)], actual: &[(f64, i32, i32)]) -> bool {
-    expected.len() == actual.len()
-        && expected
-            .iter()
-            .zip(actual)
-            .all(|(e, a)| approx_eq(e.0, a.0) && e.1 == a.1 && e.2 == a.2)
-}
-
-fn compare_speeds(expected: &[(f64, f64, f64, i32)], actual: &[(f64, f64, f64, i32)]) -> bool {
-    expected.len() == actual.len()
-        && expected.iter().zip(actual).all(|(e, a)| {
-            approx_eq(e.0, a.0) && approx_eq(e.1, a.1) && approx_eq(e.2, a.2) && e.3 == a.3
-        })
-}
-
-fn format_timing_counts(
-    bpms: usize,
-    stops: usize,
-    delays: usize,
-    warps: usize,
-    speeds: usize,
-    scrolls: usize,
-    time_signatures: usize,
-    labels: usize,
-    tickcounts: usize,
-    combos: usize,
-    fakes: usize,
-) -> String {
-    format!(
-        "bpms:{bpms} stops:{stops} delays:{delays} warps:{warps} speeds:{speeds} scrolls:{scrolls} time_sigs:{time_signatures} labels:{labels} tickcounts:{tickcounts} combos:{combos} fakes:{fakes}"
-    )
-}
-
-fn timing_counts_snapshot(timing: &TimingSnapshot) -> String {
-    format_timing_counts(
-        timing.bpms.len(),
-        timing.stops.len(),
-        timing.delays.len(),
-        timing.warps.len(),
-        timing.speeds.len(),
-        timing.scrolls.len(),
-        timing.time_signatures.len(),
-        timing.labels.len(),
-        timing.tickcounts.len(),
-        timing.combos.len(),
-        timing.fakes.len(),
-    )
-}
-
-fn timing_counts_expected(timing: &GoldenTiming) -> String {
-    format_timing_counts(
-        timing.bpms.len(),
-        timing.stops.len(),
-        timing.delays.len(),
-        timing.warps.len(),
-        timing.speeds.len(),
-        timing.scrolls.len(),
-        timing.time_signatures.len(),
-        timing.labels.len(),
-        timing.tickcounts.len(),
-        timing.combos.len(),
-        timing.fakes.len(),
-    )
-}
-
-fn compute_chart_timings(
-    simfile_data: &[u8],
-    extension: &str,
-) -> Result<Vec<ChartTimingInfo>, String> {
-    let summary = analyze(simfile_data, extension, &AnalysisOptions::default())?;
-
-    let mut results = Vec::new();
-    for chart in &summary.charts {
-        let timing = build_timing_snapshot(chart, &summary);
-        results.push(ChartTimingInfo {
-            step_type: chart.step_type_str.clone(),
-            difficulty: chart.difficulty_str.clone(),
-            timing,
-        });
-    }
-
-    Ok(results)
 }
 
 fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), String> {
@@ -263,7 +70,7 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
     let golden_charts: Vec<GoldenChart> = serde_json::from_slice(&json_bytes)
         .map_err(|e| format!("Failed to parse baseline JSON: {e}"))?;
 
-    let rssp_charts = compute_chart_timings(&raw_bytes, extension)
+    let rssp_charts = compute_chart_durations(&raw_bytes, extension, TimingOffsets::default())
         .map_err(|e| format!("RSSP Parsing Error: {e}"))?;
 
     let mut golden_map: HashMap<(String, String), Vec<GoldenChart>> = HashMap::new();
@@ -277,7 +84,7 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
         golden_map.entry(key).or_default().push(golden);
     }
 
-    let mut rssp_map: HashMap<(String, String), Vec<ChartTimingInfo>> = HashMap::new();
+    let mut rssp_map: HashMap<(String, String), Vec<ChartDuration>> = HashMap::new();
     for chart in rssp_charts {
         let step_type_lower = chart.step_type.to_ascii_lowercase();
         if step_type_lower != "dance-single" && step_type_lower != "dance-double" {
@@ -311,44 +118,39 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
                 .and_then(|entry| entry.meter)
                 .map_or_else(|| (idx + 1).to_string(), |meter| meter.to_string());
 
-            let expected_timing = expected.and_then(|entry| entry.timing.as_ref());
-            let actual_timing = actual.map(|entry| &entry.timing);
-            let matches = match (expected_timing, actual_timing) {
-                (Some(exp), Some(act)) => timing_matches(exp, act),
+            let expected_val = expected.map(|e| round_sig_figs_itg(e.duration_seconds));
+            let actual_val = actual.map(|a| a.duration_seconds);
+            let matches = match (expected_val, actual_val) {
+                (Some(exp), Some(act)) => (exp - act).abs() <= 0.001,
                 _ => false,
             };
             let status = if matches { "....ok" } else { "....MISMATCH" };
 
             println!(
-                "  {} {} [{}]: timing {} -> {} {}",
+                "  {} {} [{}]: duration_seconds: {} -> {} {}",
                 step_type,
                 difficulty,
                 meter_label,
-                expected_timing.map_or_else(|| "-".to_string(), timing_counts_expected),
-                actual_timing.map_or_else(|| "-".to_string(), timing_counts_snapshot),
+                expected_val.map_or_else(|| "-".to_string(), |v| format!("{v:.3}")),
+                actual_val.map_or_else(|| "-".to_string(), |v| format!("{v:.3}")),
                 status
             );
         }
 
         let matches = expected_entries.len() == actual_entries.len()
-            && expected_entries
-                .iter()
-                .zip(&actual_entries)
-                .all(|(expected, actual)| {
-                    let Some(expected_timing) = expected.timing.as_ref() else {
-                        return false;
-                    };
-                    timing_matches(expected_timing, &actual.timing)
-                });
+            && expected_entries.iter().zip(&actual_entries).all(|(e, a)| {
+                let expected_val = round_sig_figs_itg(e.duration_seconds);
+                (expected_val - a.duration_seconds).abs() <= 0.001
+            });
         if !matches {
-            let expected_values: Vec<&GoldenTiming> = expected_entries
+            let expected_values: Vec<f64> = expected_entries
                 .iter()
-                .filter_map(|e| e.timing.as_ref())
+                .map(|e| round_sig_figs_itg(e.duration_seconds))
                 .collect();
-            let actual_values: Vec<&TimingSnapshot> =
-                actual_entries.iter().map(|a| &a.timing).collect();
+            let actual_values: Vec<f64> =
+                actual_entries.iter().map(|a| a.duration_seconds).collect();
             return Err(format!(
-                "\n\nMISMATCH DETECTED\nFile: {}\nChart: {} {}\nRSSP timing:   {:?}\nGolden timing: {:?}\n",
+                "\n\nMISMATCH DETECTED\nFile: {}\nChart: {} {}\nRSSP duration_seconds:   {:?}\nGolden duration_seconds: {:?}\n",
                 path.display(),
                 step_type,
                 difficulty,
@@ -364,7 +166,7 @@ fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), S
 fn main() {
     let args = Arguments::from_args();
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = parity_harness::rssp_dir();
     let packs_dir = manifest_dir.join("tests/data/packs");
     let baseline_dir = manifest_dir.join("tests/data/baseline");
 
@@ -488,7 +290,7 @@ fn main() {
             }
             println!();
             println!(
-                "rerun: cargo test --test timing_parity -- --exact {:?}",
+                "rerun: cargo test --manifest-path tools/Cargo.toml --test duration_parity -- --exact {:?}",
                 failure.name
             );
         }

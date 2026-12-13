@@ -3,6 +3,10 @@ use std::sync::Arc;
 use tokio::runtime::Builder;
 use tokio::task::JoinSet;
 
+pub fn rssp_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/rssp")
+}
+
 pub fn run<T, R, F>(tests: Vec<T>, threads: Option<usize>, check: F) -> Vec<R>
 where
     T: Send + 'static,

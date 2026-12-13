@@ -7,7 +7,7 @@
 //! `Steps:GetNoteAnnotations()` dump.
 //!
 //! Usage:
-//!   cargo run --example `dump_annotations` -- <path-to.sm|.ssc> [--json]
+//!   cargo run --manifest-path tools/Cargo.toml --example dump_annotations -- <path-to.sm|.ssc> [--json]
 //!
 //! Without `--json` it prints a compact per-chart summary; with `--json` it
 //! emits `[{steps_type, difficulty, note_annotations:[...]}]` matching the

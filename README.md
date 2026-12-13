@@ -13,7 +13,7 @@ For the fields that `rssp` parses and computes, the goal is **100% parity** with
 * [ITGmania](https://github.com/itgmania/itgmania) (engine/parser/timing/tech counts)
 * [Simply Love](https://github.com/Simply-Love/Simply-Love-SM5) (hashing/breakdowns)
 
-Golden outputs are generated with [itgmania-reference-harness](https://github.com/pnn64/itgmania-reference-harness), and the test corpus is stored in [rssp-tests](https://github.com/pnn64/rssp-tests) (included here as the `tests/data` submodule).
+Golden outputs are generated with [itgmania-reference-harness](https://github.com/pnn64/itgmania-reference-harness), and the test corpus is stored in [rssp-tests](https://github.com/pnn64/rssp-tests) (included here as the `crates/rssp/tests/data` submodule).
 
 ## Inspiration
 
@@ -71,7 +71,7 @@ Why create another simfile parser?
 
 ## Installation
 
-Production builds of `rssp-core`, `rssp` and `rssp-cli` use only the Rust standard library and workspace crates. External crates are used for tests, examples and benchmarks. Check the production dependency tree with `cargo tree --workspace --target all -e normal,build`.
+The root workspace contains only `rssp-core`, `rssp` and `rssp-cli`. With Rust installed, `cargo build --offline` and `cargo test --workspace --offline` work from a fresh checkout with an empty Cargo cache.
 
 On `wasm32-unknown-unknown`, the host supplies the elapsed-time clock. Include `{ rssp: { now_ms: () => performance.now() } }` in the WebAssembly imports. For threaded builds, use `() => performance.timeOrigin + performance.now()` to share a time origin across workers. Native and WASI builds use `std::time::Instant`.
 
@@ -80,14 +80,26 @@ On `wasm32-unknown-unknown`, the host supplies the elapsed-time clock. Include `
     ```bash
     git clone https://github.com/pnn64/rssp.git
     cd rssp
-    # Optional: fetch the parity corpus + baselines (large)
-    git submodule update --init --recursive
     ```
 3. **Build the Project:**
     ```bash
     cargo build --release
     ```
     The executable will be located at `target/release/rssp`. You can copy this to a directory in your system's `PATH` for easier access.
+
+## Tests and benchmarks
+
+Run `cargo test --workspace` for unit and integration tests. The separate [tools workspace](tools/Cargo.toml) resolves external crates for corpus parity, JSON validation, benchmarks and the annotation example. Run these commands from the repository root.
+
+```bash
+# Required only for corpus parity (large download)
+git submodule update --init --checkout crates/rssp/tests/data
+cargo test --manifest-path tools/Cargo.toml --release --test fast_all_parity
+
+cargo test --manifest-path tools/Cargo.toml --test report_json
+cargo bench --manifest-path tools/Cargo.toml --bench throughput_perf
+cargo run --manifest-path tools/Cargo.toml --example dump_annotations -- song.ssc --json
+```
 
 ## Library
 

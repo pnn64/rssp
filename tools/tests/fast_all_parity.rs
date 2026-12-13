@@ -8,12 +8,9 @@
 )]
 
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use libtest_mimic::Arguments;
 use serde::Deserialize;
@@ -57,12 +54,6 @@ struct TestCase {
 struct Failure {
     name: String,
     message: String,
-}
-
-#[derive(Debug, Clone)]
-enum ParityBackend {
-    Rssp,
-    Assp { exe: PathBuf },
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,8 +113,6 @@ struct HarnessChart {
     lifts: u32,
     #[serde(default)]
     fakes: u32,
-    #[serde(default)]
-    tech_counts: Option<TechCounts>,
     #[serde(default)]
     jumps: u32,
     #[serde(default)]
@@ -203,8 +192,6 @@ struct RsspJsonChart {
     chart_info: RsspChartInfo,
     arrow_stats: RsspArrowStats,
     gimmicks: RsspGimmicks,
-    #[serde(default)]
-    tech_counts: Option<TechCounts>,
     stream_info: RsspStreamInfo,
     nps: RsspNps,
     breakdown: RsspSnBreakdown,
@@ -243,16 +230,6 @@ struct RsspArrowStats {
 struct RsspGimmicks {
     lifts: u32,
     fakes: u32,
-}
-
-#[derive(Debug, Deserialize, Clone, PartialEq)]
-struct TechCounts {
-    crossovers: u32,
-    footswitches: u32,
-    sideswitches: u32,
-    jacks: u32,
-    brackets: u32,
-    doublesteps: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1626,197 +1603,6 @@ fn compare_step_counts(
     Ok(())
 }
 
-fn compare_tech_counts(
-    path: &Path,
-    harness_entries: &[((String, String), Vec<usize>)],
-    harness_charts: &[HarnessChart],
-    actual_map: &HashMap<(String, String), Vec<usize>>,
-    actual_charts: &[RsspJsonChart],
-) -> Result<(), String> {
-    for ((step_type, difficulty), expected_indices) in harness_entries {
-        let Some(actual_indices) = actual_map.get(&(step_type.clone(), difficulty.clone())) else {
-            println!("  {step_type} {difficulty}: baseline present, RSSP missing chart");
-            return Err(format!(
-                "\n\nMISSING CHART DETECTED\nFile: {}\nExpected: {} {}\n",
-                path.display(),
-                step_type,
-                difficulty
-            ));
-        };
-
-        let count = expected_indices.len().max(actual_indices.len());
-        for idx in 0..count {
-            let expected = expected_indices.get(idx).map(|&i| &harness_charts[i]);
-            let actual = actual_indices.get(idx).map(|&i| &actual_charts[i]);
-            let meter_label = expected
-                .and_then(|entry| entry.meter)
-                .map_or_else(|| (idx + 1).to_string(), |meter| meter.to_string());
-
-            let expected_counts = expected.and_then(|entry| entry.tech_counts.as_ref());
-            if expected.is_some() && expected_counts.is_none() {
-                return Err(format!(
-                    "\n\nMISSING BASELINE TECH COUNTS\nFile: {}\nChart: {} {}\n",
-                    path.display(),
-                    step_type,
-                    difficulty
-                ));
-            }
-
-            let actual_counts = actual.and_then(|entry| entry.tech_counts.as_ref());
-
-            let expected_crossovers = format_count(expected_counts.map(|c| c.crossovers));
-            let actual_crossovers = format_count(actual_counts.map(|c| c.crossovers));
-            let expected_footswitches = format_count(expected_counts.map(|c| c.footswitches));
-            let actual_footswitches = format_count(actual_counts.map(|c| c.footswitches));
-            let expected_sideswitches = format_count(expected_counts.map(|c| c.sideswitches));
-            let actual_sideswitches = format_count(actual_counts.map(|c| c.sideswitches));
-            let expected_jacks = format_count(expected_counts.map(|c| c.jacks));
-            let actual_jacks = format_count(actual_counts.map(|c| c.jacks));
-            let expected_brackets = format_count(expected_counts.map(|c| c.brackets));
-            let actual_brackets = format_count(actual_counts.map(|c| c.brackets));
-            let expected_doublesteps = format_count(expected_counts.map(|c| c.doublesteps));
-            let actual_doublesteps = format_count(actual_counts.map(|c| c.doublesteps));
-
-            let matches = expected_counts.is_some()
-                && actual_counts.is_some()
-                && expected_counts == actual_counts;
-
-            let status = if matches { "....ok" } else { "....MISMATCH" };
-
-            println!(
-                "  {step_type} {difficulty} [{meter_label}]: crossovers {expected_crossovers}->{actual_crossovers} | footswitches {expected_footswitches}->{actual_footswitches} | sideswitches {expected_sideswitches}->{actual_sideswitches} | jacks {expected_jacks}->{actual_jacks} | brackets {expected_brackets}->{actual_brackets} | doublesteps {expected_doublesteps}->{actual_doublesteps} {status}"
-            );
-        }
-
-        let matches = expected_indices.len() == actual_indices.len()
-            && expected_indices
-                .iter()
-                .zip(actual_indices)
-                .all(|(expected_idx, actual_idx)| {
-                    let expected = &harness_charts[*expected_idx];
-                    let actual = &actual_charts[*actual_idx];
-                    let Some(ref expected_counts) = expected.tech_counts else {
-                        return false;
-                    };
-                    let Some(ref actual_counts) = actual.tech_counts else {
-                        return false;
-                    };
-                    expected_counts == actual_counts
-                });
-        if !matches {
-            let expected_crossovers: Vec<u32> = expected_indices
-                .iter()
-                .filter_map(|&i| harness_charts[i].tech_counts.as_ref().map(|c| c.crossovers))
-                .collect();
-            let actual_crossovers: Vec<u32> = actual_indices
-                .iter()
-                .map(|&i| {
-                    actual_charts[i]
-                        .tech_counts
-                        .as_ref()
-                        .map_or(0, |c| c.crossovers)
-                })
-                .collect();
-            let expected_footswitches: Vec<u32> = expected_indices
-                .iter()
-                .filter_map(|&i| {
-                    harness_charts[i]
-                        .tech_counts
-                        .as_ref()
-                        .map(|c| c.footswitches)
-                })
-                .collect();
-            let actual_footswitches: Vec<u32> = actual_indices
-                .iter()
-                .map(|&i| {
-                    actual_charts[i]
-                        .tech_counts
-                        .as_ref()
-                        .map_or(0, |c| c.footswitches)
-                })
-                .collect();
-            let expected_sideswitches: Vec<u32> = expected_indices
-                .iter()
-                .filter_map(|&i| {
-                    harness_charts[i]
-                        .tech_counts
-                        .as_ref()
-                        .map(|c| c.sideswitches)
-                })
-                .collect();
-            let actual_sideswitches: Vec<u32> = actual_indices
-                .iter()
-                .map(|&i| {
-                    actual_charts[i]
-                        .tech_counts
-                        .as_ref()
-                        .map_or(0, |c| c.sideswitches)
-                })
-                .collect();
-            let expected_jacks: Vec<u32> = expected_indices
-                .iter()
-                .filter_map(|&i| harness_charts[i].tech_counts.as_ref().map(|c| c.jacks))
-                .collect();
-            let actual_jacks: Vec<u32> = actual_indices
-                .iter()
-                .map(|&i| actual_charts[i].tech_counts.as_ref().map_or(0, |c| c.jacks))
-                .collect();
-            let expected_brackets: Vec<u32> = expected_indices
-                .iter()
-                .filter_map(|&i| harness_charts[i].tech_counts.as_ref().map(|c| c.brackets))
-                .collect();
-            let actual_brackets: Vec<u32> = actual_indices
-                .iter()
-                .map(|&i| {
-                    actual_charts[i]
-                        .tech_counts
-                        .as_ref()
-                        .map_or(0, |c| c.brackets)
-                })
-                .collect();
-            let expected_doublesteps: Vec<u32> = expected_indices
-                .iter()
-                .filter_map(|&i| {
-                    harness_charts[i]
-                        .tech_counts
-                        .as_ref()
-                        .map(|c| c.doublesteps)
-                })
-                .collect();
-            let actual_doublesteps: Vec<u32> = actual_indices
-                .iter()
-                .map(|&i| {
-                    actual_charts[i]
-                        .tech_counts
-                        .as_ref()
-                        .map_or(0, |c| c.doublesteps)
-                })
-                .collect();
-
-            return Err(format!(
-                "\n\nMISMATCH DETECTED\nFile: {}\nChart: {} {}\nRSSP crossovers:   {:?}\nGolden crossovers: {:?}\nRSSP footswitches:  {:?}\nGolden footswitches: {:?}\nRSSP sideswitches:  {:?}\nGolden sideswitches: {:?}\nRSSP jacks:         {:?}\nGolden jacks:       {:?}\nRSSP brackets:      {:?}\nGolden brackets:    {:?}\nRSSP doublesteps:   {:?}\nGolden doublesteps: {:?}\n",
-                path.display(),
-                step_type,
-                difficulty,
-                actual_crossovers,
-                expected_crossovers,
-                actual_footswitches,
-                expected_footswitches,
-                actual_sideswitches,
-                expected_sideswitches,
-                actual_jacks,
-                expected_jacks,
-                actual_brackets,
-                expected_brackets,
-                actual_doublesteps,
-                expected_doublesteps
-            ));
-        }
-    }
-
-    Ok(())
-}
-
 fn compare_stream_breakdown(
     path: &Path,
     harness_entries: &[((String, String), Vec<usize>)],
@@ -2375,9 +2161,9 @@ fn run_rssp_json(raw_bytes: &[u8], extension: &str) -> Result<RsspJsonFile, Stri
         strip_tags: false,
         mono_threshold: 6,
         custom_patterns: Vec::new(),
-        compute_tech_counts: true,
+        compute_tech_counts: false,
         compute_note_annotations: false,
-        compute_pattern_counts: true,
+        compute_pattern_counts: false,
         translate_markers: false,
     };
     let summary = analyze(raw_bytes, extension, &options)?;
@@ -2386,77 +2172,12 @@ fn run_rssp_json(raw_bytes: &[u8], extension: &str) -> Result<RsspJsonFile, Stri
     serde_json::from_slice(&stdout).map_err(|e| format!("Failed to parse rssp JSON: {e}"))
 }
 
-fn run_assp_json(
-    raw_bytes: &[u8],
-    extension: &str,
-    file_hash: &str,
-    exe: &Path,
-) -> Result<RsspJsonFile, String> {
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-    if !exe.exists() {
-        return Err(format!(
-            "ASSP executable was not found at {}. Build it with `..\\..\\..\\assp\\build.ps1` or set ASSP_EXE.",
-            exe.display()
-        ));
-    }
-
-    let temp_path = env::temp_dir().join(format!(
-        "rssp-all-parity-assp-{}-{}-{file_hash}.{extension}",
-        std::process::id(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::write(&temp_path, raw_bytes)
-        .map_err(|e| format!("Failed to write temporary simfile for ASSP: {e}"))?;
-
-    let output = Command::new(exe)
-        .arg(&temp_path)
-        .arg("--json")
-        .output()
-        .map_err(|e| format!("Failed to run ASSP: {e}"))?;
-
-    let _ = fs::remove_file(&temp_path);
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(format!(
-            "ASSP exited with status {}\nstdout:\n{}\nstderr:\n{}",
-            output.status, stdout, stderr
-        ));
-    }
-
-    serde_json::from_slice(&output.stdout).map_err(|e| {
-        format!(
-            "Failed to parse ASSP JSON: {e}\nstdout prefix:\n{}",
-            String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(4096)])
-        )
-    })
-}
-
-fn run_actual_json(
-    raw_bytes: &[u8],
-    extension: &str,
-    file_hash: &str,
-    backend: &ParityBackend,
-) -> Result<RsspJsonFile, String> {
-    match backend {
-        ParityBackend::Rssp => run_rssp_json(raw_bytes, extension),
-        ParityBackend::Assp { exe } => run_assp_json(raw_bytes, extension, file_hash, exe),
-    }
-}
-
 fn read_zst(path: &Path) -> Result<Vec<u8>, String> {
     let compressed = fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
     zstd::decode_all(&compressed[..]).map_err(|e| format!("Failed to decompress file: {e}"))
 }
 
-fn check_file(
-    path: &Path,
-    extension: &str,
-    baseline_dir: &Path,
-    backend: &ParityBackend,
-) -> Result<(), String> {
+fn check_file(path: &Path, extension: &str, baseline_dir: &Path) -> Result<(), String> {
     let compressed_bytes = fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
 
     let raw_bytes = zstd::decode_all(&compressed_bytes[..])
@@ -2497,7 +2218,7 @@ fn check_file(
     let rssp_file: RsspBaselineFile = serde_json::from_slice(&rssp_json)
         .map_err(|e| format!("Failed to parse baseline JSON: {e}"))?;
 
-    let actual = run_actual_json(&raw_bytes, extension, &file_hash, backend)?;
+    let actual = run_rssp_json(&raw_bytes, extension)?;
 
     let harness_map = build_index(&harness_charts, |c| &c.step_type, |c| &c.difficulty);
     let actual_map = build_index(
@@ -2568,13 +2289,6 @@ fn check_file(
         &actual_map,
         &actual.charts,
     )?;
-    compare_tech_counts(
-        path,
-        &harness_entries,
-        &harness_charts,
-        &actual_map,
-        &actual.charts,
-    )?;
     compare_stream_breakdown(
         path,
         &harness_entries,
@@ -2600,32 +2314,12 @@ fn check_file(
     Ok(())
 }
 
-fn default_assp_exe(manifest_dir: &Path) -> PathBuf {
-    manifest_dir
-        .join("../../..")
-        .join("assp")
-        .join("target")
-        .join("assp.exe")
-}
-
-fn parity_backend(manifest_dir: &Path) -> ParityBackend {
-    match env::var("RSSP_ALL_PARITY_BACKEND") {
-        Ok(value) if value.eq_ignore_ascii_case("assp") => {
-            let exe = env::var_os("ASSP_EXE")
-                .map_or_else(|| default_assp_exe(manifest_dir), PathBuf::from);
-            ParityBackend::Assp { exe }
-        }
-        _ => ParityBackend::Rssp,
-    }
-}
-
 fn main() {
     let args = Arguments::from_args();
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = parity_harness::rssp_dir();
     let packs_dir = manifest_dir.join("tests/data/packs");
     let baseline_dir = manifest_dir.join("tests/data/baseline");
-    let backend = parity_backend(&manifest_dir);
 
     if !packs_dir.exists() {
         println!("No tests/packs directory found.");
@@ -2701,10 +2395,10 @@ fn main() {
         return;
     }
 
-    println!("running {} tests with {:?}", tests.len(), backend);
+    println!("running {} tests", tests.len());
 
     let results = parity_harness::run(tests, args.test_threads, move |test: TestCase| {
-        let result = check_file(&test.path, &test.extension, &baseline_dir, &backend);
+        let result = check_file(&test.path, &test.extension, &baseline_dir);
         (test, result)
     });
     let mut num_passed = 0u64;
@@ -2747,7 +2441,7 @@ fn main() {
             }
             println!();
             println!(
-                "rerun: cargo test --test all_parity -- --exact {:?}",
+                "rerun: cargo test --manifest-path tools/Cargo.toml --test fast_all_parity -- --exact {:?}",
                 failure.name
             );
         }

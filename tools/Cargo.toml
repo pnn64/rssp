@@ -1,0 +1,115 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "rssp-tools"
+edition = "2024"
+publish = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.bench]
+debug = true
+
+[dev-dependencies]
+rssp = { path = "../crates/rssp" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+walkdir = "2.5.0"
+md5 = "0.8.1"
+libtest-mimic = "0.8.2"
+zstd = "0.14.3"
+criterion = "0.8.2"
+pretty_assertions = "1.4.1"
+ctrlc = "3.5.2"
+tokio = { version = "1.54.0", features = ["rt"] }
+
+[[test]]
+name = "hash_parity"
+harness = false
+
+[[test]]
+name = "bpm_parity"
+harness = false
+
+[[test]]
+name = "metadata_parity"
+harness = false
+
+[[test]]
+name = "step_counts_parity"
+harness = false
+
+[[test]]
+name = "duration_parity"
+harness = false
+
+[[test]]
+name = "nps_parity"
+harness = false
+
+[[test]]
+name = "tech_counts_parity"
+harness = false
+
+[[test]]
+name = "note_annotations_parity"
+harness = false
+
+[[test]]
+name = "timing_parity"
+harness = false
+
+[[test]]
+name = "breakdown_parity"
+harness = false
+
+[[test]]
+name = "rssp_unique_parity"
+harness = false
+
+[[test]]
+name = "all_parity"
+harness = false
+
+[[test]]
+name = "fast_all_parity"
+harness = false
+
+[[test]]
+name = "serialize_parity"
+harness = false
+
+[[bench]]
+name = "throughput_perf"
+path = "../crates/rssp/benches/throughput_perf.rs"
+harness = false
+
+[[bench]]
+name = "allocation_perf"
+path = "../crates/rssp/benches/allocation_perf.rs"
+harness = false
+
+[[bench]]
+name = "nps_perf"
+path = "../crates/rssp/benches/nps_perf.rs"
+harness = false
+
+[[bench]]
+name = "scan_perf"
+path = "../crates/rssp/benches/scan_perf.rs"
+harness = false
+
+[[bench]]
+name = "hotpath_perf"
+path = "../crates/rssp/benches/hotpath_perf.rs"
+harness = false
+
+[lints.clippy]
+pedantic = "warn"
+
+inline_always = "allow"
