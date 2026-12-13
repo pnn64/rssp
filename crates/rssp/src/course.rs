@@ -1,16 +1,14 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::ffi::{OsStr, OsString};
-use std::hash::BuildHasher;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use memchr::{memchr, memchr2};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
-#[cfg(target_arch = "wasm32")]
-use web_time::{Duration, Instant};
+use rssp_core::scan::find_any;
 
+use crate::Instant;
 use crate::analysis::{AnalysisOptions, AnalysisScratch, PreparedAnalysis, analyze_prepared_in};
 use crate::assets;
 use crate::math::{round_dp, round_sig_figs_6};
@@ -204,19 +202,14 @@ fn shift_diff(base: Difficulty, course: Difficulty) -> Difficulty {
 
 #[inline(always)]
 fn scan_term(slice: &[u8]) -> Option<(usize, usize)> {
-    // Short tags avoid the setup cost of a vector search.
-    let start = if slice.len() < 32 {
-        0
-    } else {
-        memchr2(b';', b'\\', slice)?
-    };
-    let mut bs = 0usize;
-    for (i, &b) in slice[start..].iter().enumerate() {
-        let escaped = bs & 1 != 0;
-        if b == b';' && !escaped {
-            return Some((start + i, start + i + 1));
+    let mut start = 0;
+    while let Some(i) = find_any(slice.get(start..)?, *b";\\") {
+        let pos = start + i;
+        if slice[pos] == b';' {
+            return Some((pos, pos + 1));
         }
-        bs = if b == b'\\' { bs + 1 } else { 0 };
+        // A backslash consumes the following byte, including a second backslash.
+        start = pos + 2;
     }
     None
 }
@@ -333,7 +326,6 @@ fn parse_repeat(raw: &[u8]) -> bool {
 }
 
 fn parse_sort_pick(raw: &str) -> Option<(SongSort, i32)> {
-    let raw = raw.trim();
     let (sort, rest) = if let Some(s) = raw.strip_prefix("BEST") {
         (SongSort::MostPlays, s)
     } else if let Some(s) = raw.strip_prefix("WORST") {
@@ -349,7 +341,6 @@ fn parse_sort_pick(raw: &str) -> Option<(SongSort, i32)> {
 }
 
 fn parse_song(raw: &str) -> (CourseSong, bool) {
-    let raw = raw.trim();
     if raw == "*" {
         return (CourseSong::RandomAny, true);
     }
@@ -430,7 +421,6 @@ fn parse_meter_range(raw: &str) -> Option<(i32, i32)> {
 }
 
 fn parse_steps(raw: &str) -> StepsSpec {
-    let raw = raw.trim();
     if let Some(diff) = parse_difficulty_label(raw) {
         return StepsSpec::Difficulty(diff);
     }
@@ -812,13 +802,13 @@ pub fn parse_crs(data: &[u8]) -> Result<CourseFile, String> {
 
     let mut i = 0usize;
     while i < data.len() {
-        let Some(pos) = memchr(b'#', &data[i..]) else {
+        let Some(pos) = find_any(&data[i..], *b"#") else {
             break;
         };
         i += pos;
         let tag_start = i;
         let s = &data[i..];
-        let Some(name_end) = memchr(b':', s) else {
+        let Some(name_end) = find_any(s, *b":") else {
             i += 1;
             continue;
         };
@@ -1195,9 +1185,33 @@ enum CourseHashKey {
     Other(String),
 }
 
-// These keys are locally computed fixed-width chart digests, so the fast,
-// per-table-seeded hasher is appropriate for this internal dedup set.
-type CourseHashSet = HashSet<CourseHashKey, foldhash::fast::RandomState>;
+// Locally computed chart digests already have entropy in both halves.
+// Fold them into a bucket index. HashSet still compares the entire key.
+#[derive(Default)]
+struct DigestHasher(u64);
+
+impl Hasher for DigestHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+        if let [a, b] = bytes.as_chunks::<8>().0
+            && bytes.len() == 16
+        {
+            let halves = u64::from_ne_bytes(*a) ^ u64::from_ne_bytes(*b).rotate_left(29);
+            let mixed = halves.wrapping_mul(MIX);
+            self.0 ^= mixed ^ (mixed >> 32);
+        } else {
+            for &byte in bytes {
+                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(MIX);
+            }
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type CourseHashSet = HashSet<CourseHashKey, BuildHasherDefault<DigestHasher>>;
 
 // Small courses defer hash-table creation until a ninth distinct digest. Larger
 // courses retain the prior in-loop hash path to bound the extra traversal.
@@ -1221,11 +1235,7 @@ impl CourseHashKey {
     }
 }
 
-fn dedup_push<S: BuildHasher>(
-    vec: &mut Vec<String>,
-    seen: &mut HashSet<CourseHashKey, S>,
-    value: &str,
-) {
+fn dedup_push(vec: &mut Vec<String>, seen: &mut CourseHashSet, value: &str) {
     if value.is_empty() {
         return;
     }
@@ -1238,7 +1248,7 @@ fn dedup_push<S: BuildHasher>(
 fn seed_hashes(values: &[String]) -> CourseHashSet {
     let mut hashed = CourseHashSet::with_capacity_and_hasher(
         LINEAR_HASH_LIMIT * 2,
-        foldhash::fast::RandomState::default(),
+        BuildHasherDefault::default(),
     );
     hashed.extend(values.iter().map(|value| CourseHashKey::from_str(value)));
     hashed

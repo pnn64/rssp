@@ -14,6 +14,10 @@ use std::path::PathBuf;
 
 mod graph;
 
+#[cfg(test)]
+#[path = "../../rssp/benches/support/private_perf.rs"]
+mod perf;
+
 use graph::{ColorScheme, generate_density_graph_png};
 use rssp::matrix::get_difficulty;
 use rssp::report::{OutputMode, SimfileSummary, write_course_reports, write_reports};

@@ -1,81 +1,49 @@
 use std::fs::File;
 
+mod png;
+
+const WIDTH: usize = 1000;
+const HEIGHT: usize = 400;
+type Rgb = [u8; 3];
+
 #[derive(Debug, Clone, Copy)]
 pub enum ColorScheme {
     Default,
     Alternative,
 }
 
-fn generate_graph_pixels(
-    measure_nps_vec: &[f64],
-    max_nps: f64,
-    width: u32,
-    height: u32,
-    bottom_color: [u8; 3],
-    top_color: [u8; 3],
-    bg_color: [u8; 3],
-) -> Vec<u8> {
-    let color_gradient: Vec<[u8; 3]> = (0..height)
-        .map(|y| {
-            let frac = f64::from(height - 1 - y) / (f64::from(height) - 1.0);
-            let r = (f64::from(bottom_color[0])
-                + (f64::from(top_color[0]) - f64::from(bottom_color[0])) * frac)
-                .round() as u8;
-            let g = (f64::from(bottom_color[1])
-                + (f64::from(top_color[1]) - f64::from(bottom_color[1])) * frac)
-                .round() as u8;
-            let b = (f64::from(bottom_color[2])
-                + (f64::from(top_color[2]) - f64::from(bottom_color[2])) * frac)
-                .round() as u8;
-            [r, g, b]
+fn gradient(scheme: ColorScheme) -> [Rgb; HEIGHT] {
+    let (bottom, top): (Rgb, Rgb) = match scheme {
+        ColorScheme::Default => ([0, 184, 204], [130, 0, 161]),
+        ColorScheme::Alternative => ([247, 243, 51], [236, 122, 25]),
+    };
+    std::array::from_fn(|y| {
+        let frac = (HEIGHT - 1 - y) as f64 / (HEIGHT - 1) as f64;
+        std::array::from_fn(|i| {
+            let start = f64::from(bottom[i]);
+            (start + (f64::from(top[i]) - start) * frac).round() as u8
         })
-        .collect();
+    })
+}
 
-    let mut img_buffer = vec![0; (width * height * 3) as usize];
-    for pixel in img_buffer.as_chunks_mut::<3>().0 {
-        *pixel = bg_color;
+fn bar_tops(values: &[f64], max_nps: f64) -> [u16; WIDTH] {
+    if values.is_empty() || max_nps <= 0.0 || max_nps.is_nan() {
+        return [HEIGHT as u16; WIDTH];
     }
-
-    if !measure_nps_vec.is_empty() && max_nps > 0.0 {
-        let num_measures = measure_nps_vec.len();
-        let measure_width = f64::from(width) / num_measures as f64;
-
-        let h_vec: Vec<f64> = measure_nps_vec
-            .iter()
-            .map(|&nps| (nps / max_nps).min(1.0) * f64::from(height))
-            .collect();
-
-        for x in 0..width {
-            let x_f = f64::from(x);
-            let i = (x_f / measure_width).floor() as usize;
-            if i >= num_measures {
-                continue;
-            }
-
-            let frac = (i as f64).mul_add(-measure_width, x_f) / measure_width;
-
-            let h_start = h_vec[i];
-            let h_end = if i < num_measures - 1 {
-                h_vec[i + 1]
-            } else {
-                h_start
-            };
-            let h_x = frac.mul_add(h_end - h_start, h_start);
-            let bar_height = h_x.round() as u32;
-
-            if bar_height == 0 {
-                continue;
-            }
-
-            let y_top = height.saturating_sub(bar_height);
-            for y in y_top..height {
-                let color = color_gradient[y as usize];
-                let idx = (y * width + x) as usize * 3;
-                img_buffer[idx..idx + 3].copy_from_slice(&color);
-            }
+    let width = WIDTH as f64 / values.len() as f64;
+    let height = |i: usize| (values[i] / max_nps).min(1.0) * HEIGHT as f64;
+    std::array::from_fn(|x| {
+        let x = x as f64;
+        let i = (x / width).floor() as usize;
+        if i >= values.len() {
+            return HEIGHT as u16;
         }
-    }
-    img_buffer
+        let frac = (i as f64).mul_add(-width, x) / width;
+        let start = height(i);
+        let end = height((i + 1).min(values.len() - 1));
+        let bar = frac.mul_add(end - start, start).round() as u32;
+        (HEIGHT as u32).saturating_sub(bar) as u16
+    })
 }
 
 pub fn generate_density_graph_png(
@@ -84,33 +52,74 @@ pub fn generate_density_graph_png(
     short_hash: &str,
     color_scheme: ColorScheme,
 ) -> std::io::Result<()> {
-    const IMAGE_WIDTH: u32 = 1000;
-    const GRAPH_HEIGHT: u32 = 400;
-
-    let (bottom_color, top_color, bg_color) = match color_scheme {
-        ColorScheme::Default => ([0, 184, 204], [130, 0, 161], [30, 40, 47]), // Cyan to Purple
-        ColorScheme::Alternative => ([247, 243, 51], [236, 122, 25], [30, 40, 47]), // Yellow to Orange
+    let tops = bar_tops(measure_nps_vec, max_nps);
+    let colors = gradient(color_scheme);
+    let suffix = match color_scheme {
+        ColorScheme::Default => ".png",
+        ColorScheme::Alternative => "-alt.png",
     };
-    let img_buffer_rgb = generate_graph_pixels(
-        measure_nps_vec,
-        max_nps,
-        IMAGE_WIDTH,
-        GRAPH_HEIGHT,
-        bottom_color,
-        top_color,
-        bg_color,
-    );
-
-    let filename = match color_scheme {
-        ColorScheme::Default => format!("{short_hash}.png"),
-        ColorScheme::Alternative => format!("{short_hash}-alt.png"),
-    };
+    let mut filename = String::with_capacity(short_hash.len() + suffix.len());
+    filename.push_str(short_hash);
+    filename.push_str(suffix);
     let file = File::create(filename)?;
-    let mut encoder = png::Encoder::new(file, IMAGE_WIDTH, GRAPH_HEIGHT);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(&img_buffer_rgb)?;
+    png::write_graph(file, &tops, &colors)
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hint::black_box;
+
+    #[test]
+    #[ignore = "explicit graph benchmark, run alone with RSSP_PASS_ITERS=10"]
+    fn graph_perf() {
+        for n in [0, 32, 1000] {
+            let values: Vec<_> = (0..n).map(|i| f64::from(i * 71 % 103)).collect();
+            let mut out = Vec::with_capacity(65536);
+            crate::perf::measure(&format!("graph/{n}"), WIDTH * HEIGHT, || {
+                out.clear();
+                let tops = bar_tops(black_box(&values), 103.0);
+                let colors = gradient(black_box(ColorScheme::Default));
+                png::write_graph(&mut out, &tops, &colors).expect("graph");
+                black_box(&out);
+            });
+        }
+    }
+
+    #[test]
+    fn graph_bytes() {
+        // First eight SHA-1 bytes of the complete png 0.18.1 files from
+        // 9e52485. Regenerate with that CLI renderer only if the format changes.
+        for (n, normal, alt) in [
+            (0, "8a6f062aa2a9ed69", "8a6f062aa2a9ed69"),
+            (2, "9bbcbdfa7a5adbce", "7ec1713dfcc93e6c"),
+            (32, "b76b2c5ae390588f", "8cf58844587d9964"),
+            (997, "cb88a36ef6efd4b4", "320eca8b6e602266"),
+            (1000, "02b6b3136335f0dd", "a703d48749c5e80a"),
+            (2048, "fa4c441a6fd4085f", "f3a3ca85e2152c2c"),
+        ] {
+            let values: Vec<_> = (0..n)
+                .map(|i| {
+                    f64::from(if n == 997 {
+                        (i * i * 31 + 29 * i) % 103
+                    } else {
+                        i * 71 % 103
+                    })
+                })
+                .collect();
+            let tops = bar_tops(&values, 103.0);
+            for (scheme, expected) in [
+                (ColorScheme::Default, normal),
+                (ColorScheme::Alternative, alt),
+            ] {
+                let mut out = Vec::new();
+                png::write_graph(&mut out, &tops, &gradient(scheme)).expect("graph");
+                assert_eq!(
+                    rssp::hash::compute_chart_hash(&out, ""),
+                    expected,
+                    "{n} {scheme:?}"
+                );
+            }
+        }
+    }
 }

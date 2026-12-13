@@ -232,7 +232,7 @@ fn load_participant(part: &[u8], width: usize, owner: u8) -> (Vec<Track>, usize)
 fn merge_routine(data: &[u8], width: usize) -> RoutineChart {
     // The added final LF only changes raw measure counts after empty/trailing separators.
     let clean: Cow<'_, [u8]> = if matches!(data.last(), Some(&last) if !matches!(last, b',' | b'&'))
-        && memchr::memchr(b'/', data).is_none()
+        && crate::scan::find_any(data, *b"/").is_none()
     {
         Cow::Borrowed(data)
     } else {

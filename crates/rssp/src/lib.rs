@@ -15,6 +15,13 @@
 #[path = "../benches/support/private_perf.rs"]
 mod perf;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::Instant;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod web;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use web::Instant;
+
 pub mod analysis;
 pub mod assets;
 pub mod course;

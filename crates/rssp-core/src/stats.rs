@@ -1,4 +1,5 @@
 use crate::routine::RoutineChart;
+use crate::scan::find_any;
 use crate::timing::{
     JudgableRowCursor, TimingData, beat_to_note_row, beat_to_note_row_f32, has_nonjudgable_rows,
     note_row_to_beat,
@@ -327,12 +328,16 @@ fn tap_mask8(line: &[u8]) -> Option<u8> {
     Some(lo | (hi << 4))
 }
 
-#[inline(always)]
-fn byte_hits(word: u64, byte: u8) -> u64 {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let x = word ^ (u64::from(byte) * LO);
-    x.wrapping_sub(LO) & !x & HI
+// Plain tap rows are already in output form. They cannot contain comments,
+// measure boundaries or keysound indices. Leave all other rows to next_line.
+fn next_taps<'a, const L: usize>(data: &'a [u8], offset: &mut usize) -> Option<(&'a [u8; 5], u8)> {
+    let row = data.get(*offset..)?.first_chunk::<5>()?;
+    if L != 4 || row[4] != b'\n' {
+        return None;
+    }
+    let mask = tap_mask4(row)?;
+    *offset += 5;
+    Some((row, mask))
 }
 
 #[inline(always)]
@@ -356,46 +361,6 @@ pub(crate) fn count_byte(slice: &[u8], needle: u8) -> usize {
 }
 
 #[inline(always)]
-fn find_byte(slice: &[u8], needle: u8) -> Option<usize> {
-    let mut i = 0usize;
-    let (chunks, rem) = slice.as_chunks::<8>();
-    for chunk in chunks {
-        let hits = byte_hits(u64::from_le_bytes(*chunk), needle);
-        if hits != 0 {
-            return Some(i + hits.trailing_zeros() as usize / 8);
-        }
-        i += 8;
-    }
-    for (j, &b) in rem.iter().enumerate() {
-        if b == needle {
-            return Some(i + j);
-        }
-    }
-    None
-}
-
-// First newline, delimiter, or slash. Each needle's lowest SWAR hit is exact,
-// so the lowest combined hit is too.
-#[inline(always)]
-fn find_line_stop(slice: &[u8]) -> Option<usize> {
-    let (chunks, rem) = slice.as_chunks::<8>();
-    for (i, chunk) in chunks.iter().enumerate() {
-        let word = u64::from_le_bytes(*chunk);
-        let hits = byte_hits(word, b'\n')
-            | byte_hits(word, b',')
-            | byte_hits(word, b';')
-            | byte_hits(word, b'/');
-        if hits != 0 {
-            return Some(i * 8 + hits.trailing_zeros() as usize / 8);
-        }
-    }
-    let tail = rem
-        .iter()
-        .position(|b| matches!(b, b'\n' | b',' | b';' | b'/'));
-    tail.map(|rel| chunks.len() * 8 + rel)
-}
-
-#[inline(always)]
 fn next_line<'a>(data: &'a [u8], offset: &mut usize) -> Option<&'a [u8]> {
     let start = *offset;
     let rest = data.get(start..)?;
@@ -404,7 +369,7 @@ fn next_line<'a>(data: &'a [u8], offset: &mut usize) -> Option<&'a [u8]> {
     // ignore delimiters in trailing comments. One scan stops at the first
     // newline, delimiter, or comment; a lone slash resumes it.
     let mut pos = 0;
-    while let Some(rel) = find_line_stop(&rest[pos..]) {
+    while let Some(rel) = find_any(&rest[pos..], *b"\n,;/") {
         let stop = pos + rel;
         match rest[stop] {
             b'\n' => {
@@ -417,7 +382,7 @@ fn next_line<'a>(data: &'a [u8], offset: &mut usize) -> Option<&'a [u8]> {
                 return Some(&rest[..end]);
             }
             _ if rest.get(stop + 1) == Some(&b'/') => {
-                let end = find_byte(&rest[stop..], b'\n').map_or(rest.len(), |rel| stop + rel);
+                let end = find_any(&rest[stop..], *b"\n").map_or(rest.len(), |rel| stop + rel);
                 *offset = start + end + 1;
                 return Some(&rest[..stop]);
             }
@@ -1412,7 +1377,15 @@ fn minimize_rows_direct_impl<const L: usize, const BEATS: bool, const NOTES: boo
             };
 
         let mut line_off = 0usize;
-        while let Some(raw) = next_line(data, &mut line_off) {
+        loop {
+            if let Some((row, _)) = next_taps::<L>(data, &mut line_off) {
+                output.extend_from_slice(row);
+                measure_rows += 1;
+                continue;
+            }
+            let Some(raw) = next_line(data, &mut line_off) else {
+                break;
+            };
             let line = skip_ws(raw);
             if line.is_empty() || line[0] == b'/' {
                 continue;
@@ -1927,7 +1900,14 @@ where
 {
     let (mut spaced, mut done) = (true, false);
     let mut line_off = 0usize;
-    while let Some(raw) = next_line(data, &mut line_off) {
+    loop {
+        if let Some((_, taps)) = next_taps::<L>(data, &mut line_off) {
+            spaced &= taps != 0;
+            continue;
+        }
+        let Some(raw) = next_line(data, &mut line_off) else {
+            break;
+        };
         let line = skip_ws(raw);
         if line.is_empty() || line[0] == b'/' {
             continue;
@@ -2534,6 +2514,18 @@ fn fill_densities_impl<const L: usize>(data: &[u8], densities: &mut Vec<usize>) 
 mod tests {
     use super::*;
     use crate::timing::{TimingFormat, timing_data_from_chart_data};
+
+    #[test]
+    fn mixed_row_spacing() {
+        let data = b"1000\n0100\n,0000\n1000\n,2000\r\n1000\n,1[2]000\n0000;1000\n";
+        let mut flags = Vec::new();
+        visit_measure_spacing(data, 4, |flag| {
+            flags.push(flag);
+            Ok::<_, ()>(())
+        })
+        .expect("collect flags");
+        assert_eq!(flags, [true, false, true, false]);
+    }
 
     #[test]
     fn inline_measure_delimiters_preserve_rows_and_timing() {

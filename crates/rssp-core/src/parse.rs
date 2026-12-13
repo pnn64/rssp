@@ -1,8 +1,7 @@
 use std::borrow::Cow;
 use std::io;
 
-use memchr::{memchr, memchr2, memchr3};
-
+use crate::scan::find_any;
 use crate::timing::{STEPFILE_VERSION_NUMBER, TimingFormat};
 
 #[cfg(test)]
@@ -54,14 +53,14 @@ pub fn clean_tag(tag: &str) -> Cow<'_, str> {
 
 #[must_use]
 pub fn unescape_tag(tag: &str) -> Cow<'_, str> {
-    let Some(first) = memchr(b'\\', tag.as_bytes()) else {
+    let Some(first) = find_any(tag.as_bytes(), *b"\\") else {
         return Cow::Borrowed(tag);
     };
     // Short and densely escaped suffixes favor the original character loop.
     if tag.len() - first > SCAN_PREFIX
-        && find_byte(
+        && find_any(
             &tag.as_bytes()[first + 2..(first + SCAN_PREFIX).min(tag.len())],
-            b'\\',
+            *b"\\",
         )
         .is_none()
     {
@@ -96,7 +95,7 @@ fn unescape_runs(tag: &str, first: usize) -> String {
         }
         // Skip the first byte of the escaped character. UTF-8 continuation
         // bytes cannot be a backslash; each copied span still has valid boundaries.
-        let Some(next) = find_byte(&tag.as_bytes()[search..], b'\\') else {
+        let Some(next) = find_any(&tag.as_bytes()[search..], *b"\\") else {
             out.push_str(&tag[start..]);
             break;
         };
@@ -482,72 +481,18 @@ fn starts_with_ci(slice: &[u8], tag: &[u8]) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(tag))
 }
 
-// Metadata delimiters are usually nearby. Keep a bounded inline word scan for
-// those, then let memchr scan long tag values and note blocks with SIMD.
 const SCAN_PREFIX: usize = 64;
-
-#[inline(always)]
-fn find_byte(slice: &[u8], needle: u8) -> Option<usize> {
-    let prefix_len = slice.len().min(SCAN_PREFIX);
-    let (chunks, rem) = slice[..prefix_len].as_chunks::<8>();
-    let mut i = 0;
-    for chunk in chunks {
-        let hits = byte_hits(u64::from_le_bytes(*chunk), needle);
-        if hits != 0 {
-            return Some(i + hits.trailing_zeros() as usize / 8);
-        }
-        i += 8;
-    }
-    for (j, &byte) in rem.iter().enumerate() {
-        if byte == needle {
-            return Some(i + j);
-        }
-    }
-    memchr(needle, &slice[prefix_len..]).map(|index| index + prefix_len)
-}
-
-#[inline(always)]
-fn find_either_byte(slice: &[u8], a: u8, b: u8) -> Option<usize> {
-    let prefix_len = slice.len().min(SCAN_PREFIX);
-    let (chunks, rem) = slice[..prefix_len].as_chunks::<8>();
-    let mut i = 0;
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        let hits = byte_hits(word, a) | byte_hits(word, b);
-        if hits != 0 {
-            return Some(i + hits.trailing_zeros() as usize / 8);
-        }
-        i += 8;
-    }
-    for (j, &byte) in rem.iter().enumerate() {
-        if byte == a || byte == b {
-            return Some(i + j);
-        }
-    }
-    memchr2(a, b, &slice[prefix_len..]).map(|index| index + prefix_len)
-}
-
-#[inline(always)]
-fn byte_hits(word: u64, byte: u8) -> u64 {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let x = word ^ (u64::from(byte) * LO);
-    x.wrapping_sub(LO) & !x & HI
-}
 
 /// Finds the first unescaped `;` in `slice` when there is no `#` before it.
 #[inline(always)]
 fn find_unescaped_semi_no_hash(slice: &[u8]) -> Option<usize> {
     let mut off = 0usize;
-    let mut has_hash = false;
     while off < slice.len() {
-        let rel = find_either_byte(&slice[off..], b';', b'#')?;
+        let rel = find_any(&slice[off..], *b";#")?;
         let idx = off + rel;
         let b = slice[idx];
         if b == b'#' {
-            has_hash = true;
-            off = idx + 1;
-            continue;
+            return None;
         }
         let mut bs = 0usize;
         let mut i = idx;
@@ -556,7 +501,7 @@ fn find_unescaped_semi_no_hash(slice: &[u8]) -> Option<usize> {
             i -= 1;
         }
         if bs & 1 == 0 {
-            return (!has_hash).then_some(idx);
+            return Some(idx);
         }
         off = idx + 1;
     }
@@ -564,7 +509,8 @@ fn find_unescaped_semi_no_hash(slice: &[u8]) -> Option<usize> {
 }
 
 /// Returns (`value_end`, `next_position`) if terminator found.
-#[inline(always)]
+// Share the fallback state machine across the many specialized tag sites.
+#[inline(never)]
 fn scan_tag_end(slice: &[u8], allow_nl: bool) -> Option<(usize, usize)> {
     if allow_nl && let Some(end) = find_unescaped_semi_no_hash(slice) {
         return Some((end, end + 1));
@@ -898,7 +844,7 @@ fn parse_notedata_entry(data: &[u8], start: usize) -> (Option<ParsedChartEntry<'
     let mut i = start;
 
     while i < data.len() {
-        let Some(pos) = find_byte(&data[i..], b'#') else {
+        let Some(pos) = find_any(&data[i..], *b"#") else {
             return (finalize_notedata_entry(out), data.len());
         };
         i += pos;
@@ -999,7 +945,7 @@ fn extract_sections_impl<'a>(data: &'a [u8], ext: &str) -> io::Result<ParsedSimf
     let mut i = 0;
 
     while i < data.len() {
-        let Some(pos) = find_byte(&data[i..], b'#') else {
+        let Some(pos) = find_any(&data[i..], *b"#") else {
             break;
         };
         i += pos;
@@ -1099,7 +1045,7 @@ pub fn bgchanges_values(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut i = 0usize;
     std::iter::from_fn(move || {
         while i < data.len() {
-            let pos = find_byte(&data[i..], b'#')?;
+            let pos = find_any(&data[i..], *b"#")?;
             i += pos;
             let s = &data[i..];
             let Some(tag_len) = bgchanges_tag_len(s) else {
@@ -1124,7 +1070,7 @@ pub fn note_cells(row: &[u8]) -> impl Iterator<Item = (u8, Option<u32>)> + '_ {
         let (&cell, rest) = row.split_first()?;
         row = rest;
         let index = row.strip_prefix(b"[").and_then(|annotation| {
-            let end = find_byte(annotation, b']').unwrap_or(annotation.len());
+            let end = find_any(annotation, *b"]").unwrap_or(annotation.len());
             row = annotation.get(end + 1..).unwrap_or_default();
             let index = annotation[..end].trim_ascii_start();
             let sign = usize::from(matches!(index.first(), Some(b'+' | b'-')));
@@ -1154,7 +1100,7 @@ pub fn split_notes_fields(block: &[u8]) -> (Vec<&[u8]>, &[u8]) {
 fn find_unescaped_colon(slice: &[u8]) -> Option<usize> {
     let mut off = 0usize;
     while off < slice.len() {
-        let rel = find_either_byte(&slice[off..], b'\\', b':')?;
+        let rel = find_any(&slice[off..], *b"\\:")?;
         let idx = off + rel;
         if slice[idx] == b':' {
             return Some(idx);
@@ -1177,14 +1123,14 @@ fn find_unescaped_colon(slice: &[u8]) -> Option<usize> {
 
 #[inline(always)]
 fn next_after_semi(data: &[u8], start: usize) -> usize {
-    find_byte(data.get(start..).unwrap_or(&[]), b';').map_or(data.len() + 1, |i| start + i + 1)
+    find_any(data.get(start..).unwrap_or(&[]), *b";").map_or(data.len() + 1, |i| start + i + 1)
 }
 
 #[inline(always)]
 fn scan_sm_note_data(data: &[u8], start: usize) -> (usize, usize) {
     let mut off = start;
     while off < data.len() {
-        let Some(rel) = memchr3(b';', b'\\', b':', &data[off..]) else {
+        let Some(rel) = find_any(&data[off..], *b";\\:") else {
             return (data.len(), data.len() + 1);
         };
         let idx = off + rel;

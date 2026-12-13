@@ -1853,7 +1853,7 @@ fn rows_have_holds<const LANES: usize>(rows: &[[u8; LANES]], cols: usize) -> boo
         // exit for holds near the chart's start before entering the bulk scan.
         let (head, tail) = rows.split_at(rows.len().min(8));
         return head.iter().any(has_hold)
-            || memchr::memchr2(b'2', b'4', tail.as_flattened()).is_some();
+            || crate::scan::find_any(tail.as_flattened(), *b"24").is_some();
     }
     rows.iter().any(has_hold)
 }

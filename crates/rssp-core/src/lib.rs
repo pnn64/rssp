@@ -22,6 +22,8 @@ pub mod parse;
 pub mod patterns;
 #[doc(hidden)]
 pub mod routine;
+#[doc(hidden)]
+pub mod scan;
 pub mod stats;
 pub mod step_parity;
 pub mod streams;

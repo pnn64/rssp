@@ -71,6 +71,10 @@ Why create another simfile parser?
 
 ## Installation
 
+Production builds of `rssp-core`, `rssp` and `rssp-cli` use only the Rust standard library and workspace crates. External crates are used for tests, examples and benchmarks. Check the production dependency tree with `cargo tree --workspace --target all -e normal,build`.
+
+On `wasm32-unknown-unknown`, the host supplies the elapsed-time clock. Include `{ rssp: { now_ms: () => performance.now() } }` in the WebAssembly imports. For threaded builds, use `() => performance.timeOrigin + performance.now()` to share a time origin across workers. Native and WASI builds use `std::time::Instant`.
+
 1. **Install Rust:** If you don't have Rust installed, get it from [rustup.rs](https://rustup.rs/).
 2. **Clone the Repository:**
     ```bash

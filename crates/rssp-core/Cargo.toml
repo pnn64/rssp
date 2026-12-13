@@ -8,9 +8,6 @@ repository = "https://github.com/pnn64/rssp"
 license = "MIT"
 keywords = ["stepmania", "simfile", "parser", "rust", "rssp"]
 
-[dependencies]
-memchr = { workspace = true }
-
 [lints.clippy]
 pedantic = "warn"
 

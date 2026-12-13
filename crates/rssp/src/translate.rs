@@ -1,4 +1,4 @@
-use memchr::memchr2;
+use rssp_core::scan::find_any;
 
 const INTERNAL_CODEPOINT: u32 = 0xE000;
 const INVALID_CODEPOINT: u32 = 0xFFFD;
@@ -452,7 +452,7 @@ fn alias_lookup(element: &str) -> Option<char> {
 
 #[inline(always)]
 fn marker_end(remaining: &[u8]) -> Option<usize> {
-    memchr2(b'&', b';', remaining).filter(|&index| remaining[index] == b';')
+    find_any(remaining, *b"&;").filter(|&index| remaining[index] == b';')
 }
 
 #[inline(always)]
@@ -522,7 +522,7 @@ fn parse_numeric_marker(element: &str, invalid: char) -> Option<char> {
 /// Replace &alias; markers and unicode markers in place, matching `ITGmania` behavior.
 // Keep the scan/copy state machine inline so its cursors cannot diverge across buffer helpers.
 pub fn replace_markers_in_place(text: &mut String) {
-    let Some(first) = memchr::memchr(b'&', text.as_bytes()) else {
+    let Some(first) = find_any(text.as_bytes(), *b"&") else {
         return;
     };
     let mut bytes = std::mem::take(text).into_bytes();
@@ -533,7 +533,7 @@ pub fn replace_markers_in_place(text: &mut String) {
     let mut copy_from = 0usize;
 
     while scan < len {
-        let Some(start) = memchr::memchr(b'&', &bytes[scan..len]).map(|pos| scan + pos) else {
+        let Some(start) = find_any(&bytes[scan..len], *b"&").map(|pos| scan + pos) else {
             break;
         };
         let after_amp = start + 1;

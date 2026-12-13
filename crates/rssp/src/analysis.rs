@@ -1,10 +1,7 @@
+use crate::Instant;
 use rssp_core::{meta::routine_stepstype_lanes, routine::RoutineChart};
 use std::borrow::Cow;
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-#[cfg(target_arch = "wasm32")]
-use web_time::Instant;
 
 use crate::duration::{self, TimingOffsets};
 use crate::report::{ChartSummary, SimfileSummary};

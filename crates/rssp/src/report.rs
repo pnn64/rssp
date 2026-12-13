@@ -1,13 +1,9 @@
+use rssp_core::scan::find_any;
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
-#[cfg(target_arch = "wasm32")]
-use web_time::Duration;
-
-use serde_json::Number as JsonNumber;
 
 use crate::bpm::{actual_bpm_range_raw_f32, normalize_float_digits, resolve_display_bpm};
 use crate::math::{round_dp, round_sig_figs_6, round_sig_figs_itg, roundtrip_bpm_itg};
@@ -1934,34 +1930,23 @@ fn write_json_native_bpms<W: Write>(writer: &mut W, bpms: &[(f32, f32)]) -> io::
     writer.write_all(b"\"")
 }
 
-fn write_json_number_for_key<W: Write>(
-    writer: &mut W,
-    key: Option<&str>,
-    number: &JsonNumber,
-) -> io::Result<()> {
-    if let Some(i) = number.as_i64() {
-        write!(writer, "{i}")
-    } else if let Some(u) = number.as_u64() {
-        write!(writer, "{u}")
-    } else if let Some(f) = number.as_f64() {
-        match key {
-            Some("offset") => write!(writer, "{f:.3}"),
-            None
-            | Some(
-                "beat0_offset_seconds"
-                | "beat0_group_offset_seconds"
-                | "duration_seconds"
-                | "max_nps"
-                | "bpm_min"
-                | "bpm_max"
-                | "display_bpm_min"
-                | "display_bpm_max"
-                | "bpm",
-            ) => write!(writer, "{f}"),
-            _ => write!(writer, "{f:.2}"),
-        }
-    } else {
-        write!(writer, "0")
+fn write_json_number<W: Write>(writer: &mut W, key: &str, f: f64) -> io::Result<()> {
+    if !f.is_finite() {
+        return writer.write_all(b"null");
+    }
+    match key {
+        "offset" => write!(writer, "{f:.3}"),
+        "beat0_offset_seconds"
+        | "beat0_group_offset_seconds"
+        | "duration_seconds"
+        | "max_nps"
+        | "bpm_min"
+        | "bpm_max"
+        | "display_bpm_min"
+        | "display_bpm_max"
+        | "bpm" => write_json_raw_f64(writer, f),
+        _ if f.to_bits() == 0 => writer.write_all(b"0.00"),
+        _ => write!(writer, "{f:.2}"),
     }
 }
 struct JsonObjectWriter<'a, W> {
@@ -2019,16 +2004,11 @@ impl<'a, W: Write> JsonObjectWriter<'a, W> {
     }
 
     fn field_f64(&mut self, key: &'static str, value: f64) -> io::Result<()> {
-        self.field_with(key, |writer, _| {
-            let Some(number) = JsonNumber::from_f64(value) else {
-                return writer.write_all(b"null");
-            };
-            write_json_number_for_key(writer, Some(key), &number)
-        })
+        self.field_with(key, |writer, _| write_json_number(writer, key, value))
     }
 
     fn field_u32(&mut self, key: &'static str, value: u32) -> io::Result<()> {
-        self.field_with(key, |writer, _| write_json_raw_u32(writer, value))
+        self.field_with(key, |writer, _| write_u32(writer, value))
     }
 
     fn field_bool(&mut self, key: &'static str, value: bool) -> io::Result<()> {
@@ -2058,7 +2038,7 @@ fn write_json_u32_object<W: Write>(
     object.finish()
 }
 
-fn write_json_raw_u32<W: Write>(writer: &mut W, mut value: u32) -> io::Result<()> {
+fn write_u32<W: Write>(writer: &mut W, mut value: u32) -> io::Result<()> {
     let mut buffer = [0u8; 10];
     let mut start = buffer.len();
     loop {
@@ -2305,10 +2285,16 @@ fn write_json_tech_counts<W: Write>(
 }
 
 fn write_json_raw_f64<W: Write>(writer: &mut W, value: f64) -> io::Result<()> {
-    let Some(number) = JsonNumber::from_f64(value) else {
-        return writer.write_all(b"null");
-    };
-    write_json_number_for_key(writer, None, &number)
+    // Measure arrays often contain whole NPS values. Comparing the bits
+    // keeps negative zero on the standard Display path.
+    let integer = value as u32;
+    if value.to_bits() == f64::from(integer).to_bits() {
+        write_u32(writer, integer)
+    } else if value.is_finite() {
+        write!(writer, "{value}")
+    } else {
+        writer.write_all(b"null")
+    }
 }
 
 fn write_json_scalar_iter<W: Write, T>(
@@ -2635,6 +2621,37 @@ fn write_json_spacing<W: Write>(writer: &mut W, chart: &ChartSummary) -> io::Res
     writer.write_all(b"]")
 }
 
+fn write_nps_values<W: Write>(writer: &mut W, values: &[f64]) -> io::Result<()> {
+    // Constant-density streams can have thousands of identical decimal
+    // values. Format once per run, preserving the sign of zero.
+    writer.write_all(b"[")?;
+    let mut first = true;
+    for run in values.chunk_by(|a, b| a.to_bits() == b.to_bits()) {
+        if !first {
+            writer.write_all(b", ")?;
+        }
+        first = false;
+        let value = run[0];
+        if run.len() == 1 {
+            write_json_raw_f64(writer, value)?;
+            continue;
+        }
+        // Even the smallest negative subnormal fits in 327 characters.
+        let mut text = StackText::<330>::new();
+        let repeated = if value.is_finite() {
+            write!(&mut text, ", {value}").expect("space for finite f64");
+            text.as_bytes()
+        } else {
+            b", null"
+        };
+        writer.write_all(&repeated[2..])?;
+        for _ in &run[1..] {
+            writer.write_all(repeated)?;
+        }
+    }
+    writer.write_all(b"]")
+}
+
 fn write_json_nps<W: Write>(writer: &mut W, chart: &ChartSummary, indent: usize) -> io::Result<()> {
     let mut object = JsonObjectWriter::new(writer, indent)?;
     object.field_f64("max_nps", chart.max_nps)?;
@@ -2643,15 +2660,11 @@ fn write_json_nps<W: Write>(writer: &mut W, chart: &ChartSummary, indent: usize)
         write_json_scalar_iter(
             writer,
             chart.measure_densities.iter().copied(),
-            |writer, value| write_json_raw_u32(writer, value as u32),
+            |writer, value| write_u32(writer, value as u32),
         )
     })?;
     object.field_with("nps_per_measure", |writer, _| {
-        write_json_scalar_iter(
-            writer,
-            chart.measure_nps_vec.iter().copied(),
-            |writer, value| write_json_raw_f64(writer, value),
-        )
+        write_nps_values(writer, &chart.measure_nps_vec)
     })?;
     object.field_with("equally_spaced_per_measure", |writer, _| {
         write_json_spacing(writer, chart)
@@ -2974,7 +2987,7 @@ fn write_json_pattern_counts<W: Write>(
                 custom.begin_field()?;
                 write_json_string(custom.writer, &pattern.pattern)?;
                 custom.writer.write_all(b": ")?;
-                write_json_raw_u32(custom.writer, pattern.count)?;
+                write_u32(custom.writer, pattern.count)?;
             }
             custom.finish()
         })?;
@@ -3151,13 +3164,13 @@ impl<'a, W: Write> CsvRow<'a, W> {
 fn push_str<W: Write>(out: &mut CsvRow<'_, W>, value: &str) {
     out.write_field(|writer| {
         let bytes = value.as_bytes();
-        let Some(first) = memchr::memchr2(b'"', b',', bytes) else {
+        let Some(first) = find_any(bytes, *b"\",") else {
             return writer.write_all(bytes);
         };
         writer.write_all(b"\"")?;
         writer.write_all(&bytes[..first])?;
         let mut rest = &bytes[first..];
-        while let Some(quote) = memchr::memchr(b'"', rest) {
+        while let Some(quote) = find_any(rest, *b"\"") {
             writer.write_all(&rest[..quote])?;
             writer.write_all(b"\"\"")?;
             rest = &rest[quote + 1..];
@@ -3169,6 +3182,10 @@ fn push_str<W: Write>(out: &mut CsvRow<'_, W>, value: &str) {
 
 fn push_num<W: Write, T: std::fmt::Display>(out: &mut CsvRow<'_, W>, value: T) {
     out.write_field(|writer| write!(writer, "{value}"));
+}
+
+fn push_count<W: Write>(out: &mut CsvRow<'_, W>, value: u32) {
+    out.write_field(|writer| write_u32(writer, value));
 }
 
 fn write_duration<W: Write>(writer: &mut W, seconds: i32) -> io::Result<()> {
@@ -3224,22 +3241,22 @@ fn write_csv_row<W: Write>(
     push_str(&mut row, &chart.short_hash);
     push_str(&mut row, &chart.bpm_neutral_hash);
 
-    push_num(&mut row, chart.stats.total_arrows);
-    push_num(&mut row, chart.stats.left);
-    push_num(&mut row, chart.stats.down);
-    push_num(&mut row, chart.stats.up);
-    push_num(&mut row, chart.stats.right);
+    push_count(&mut row, chart.stats.total_arrows);
+    push_count(&mut row, chart.stats.left);
+    push_count(&mut row, chart.stats.down);
+    push_count(&mut row, chart.stats.up);
+    push_count(&mut row, chart.stats.right);
 
     let (mines_judgable, fakes) = chart_mine_fake_counts(chart);
 
-    push_num(&mut row, chart.stats.total_steps);
-    push_num(&mut row, chart.stats.jumps);
-    push_num(&mut row, chart.stats.hands);
-    push_num(&mut row, chart.stats.holds);
-    push_num(&mut row, chart.stats.rolls);
-    push_num(&mut row, mines_judgable);
-    push_num(&mut row, chart.stats.lifts);
-    push_num(&mut row, fakes);
+    push_count(&mut row, chart.stats.total_steps);
+    push_count(&mut row, chart.stats.jumps);
+    push_count(&mut row, chart.stats.hands);
+    push_count(&mut row, chart.stats.holds);
+    push_count(&mut row, chart.stats.rolls);
+    push_count(&mut row, mines_judgable);
+    push_count(&mut row, chart.stats.lifts);
+    push_count(&mut row, fakes);
 
     let allow_steps_timing = steps_timing_allowed(simfile.ssc_version, simfile.timing_format);
     let stops = chart_or_global(
@@ -3279,24 +3296,24 @@ fn write_csv_row<W: Write>(
     let speed_count = count_gimmick_speed_segments(speeds);
     let scroll_count = count_gimmick_scroll_segments(scrolls);
 
-    push_num(&mut row, stop_count);
-    push_num(&mut row, delay_count);
-    push_num(&mut row, warp_count);
-    push_num(&mut row, speed_count);
-    push_num(&mut row, scroll_count);
+    push_count(&mut row, stop_count);
+    push_count(&mut row, delay_count);
+    push_count(&mut row, warp_count);
+    push_count(&mut row, speed_count);
+    push_count(&mut row, scroll_count);
 
     let total_streams = chart.total_streams;
     let total_breaks = chart.stream_counts.total_breaks;
     let (_stream_percent, adj_stream_percent, _break_percent) =
         compute_stream_percentages(total_streams, total_breaks, chart.total_measures);
 
-    push_num(&mut row, total_streams);
-    push_num(&mut row, chart.stream_counts.run16_streams);
-    push_num(&mut row, chart.stream_counts.run20_streams);
-    push_num(&mut row, chart.stream_counts.run24_streams);
-    push_num(&mut row, chart.stream_counts.run32_streams);
-    push_num(&mut row, total_breaks);
-    push_num(&mut row, chart.stream_counts.sn_breaks);
+    push_count(&mut row, total_streams);
+    push_count(&mut row, chart.stream_counts.run16_streams);
+    push_count(&mut row, chart.stream_counts.run20_streams);
+    push_count(&mut row, chart.stream_counts.run24_streams);
+    push_count(&mut row, chart.stream_counts.run32_streams);
+    push_count(&mut row, total_breaks);
+    push_count(&mut row, chart.stream_counts.sn_breaks);
     push_num(&mut row, adj_stream_percent);
     push_str(&mut row, "");
 
@@ -3563,6 +3580,49 @@ mod tests {
     use std::io::{self, Write};
 
     use super::{timing_fixed_6, write_json_native_bpms};
+
+    #[test]
+    fn nps_run_bytes() {
+        let mut out = Vec::new();
+        super::write_nps_values(
+            &mut out,
+            &[
+                0.0,
+                -0.0,
+                -0.0,
+                1.125,
+                1.125,
+                f64::NAN,
+                f64::NAN,
+                f64::INFINITY,
+                f64::INFINITY,
+                2.0,
+            ],
+        )
+        .expect("Vec write");
+        assert_eq!(out, b"[0, -0, -0, 1.125, 1.125, null, null, null, null, 2]");
+    }
+
+    #[test]
+    fn json_number_bytes() {
+        for (key, value, expected) in [
+            ("offset", -0.0, "-0.000"),
+            ("bpm", -0.0, "-0"),
+            ("bpm", 4294967295.0, "4294967295"),
+            ("bpm", 4294967296.0, "4294967296"),
+            ("bpm", 1.125, "1.125"),
+            ("tier_bpm", 1.125, "1.12"),
+            ("tier_bpm", -0.0, "-0.00"),
+            ("tier_bpm", 0.0, "0.00"),
+            ("tier_bpm", f64::INFINITY, "null"),
+            ("offset", f64::NEG_INFINITY, "null"),
+            ("bpm", f64::NAN, "null"),
+        ] {
+            let mut out = Vec::new();
+            super::write_json_number(&mut out, key, value).expect("Vec write");
+            assert_eq!(out, expected.as_bytes());
+        }
+    }
 
     #[test]
     fn json_string_bytes() {

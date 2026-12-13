@@ -6,7 +6,7 @@ use std::io;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use memchr::memchr2;
+use rssp_core::scan::find_any;
 
 use crate::parse::{bgchanges_values, decode_unescape};
 
@@ -710,7 +710,7 @@ fn match_bg_file(
 }
 
 fn find_bg_delimiter(rem: &str) -> Option<usize> {
-    memchr2(b'=', b',', rem.as_bytes())
+    find_any(rem.as_bytes(), *b"=,")
 }
 
 fn for_each_bgchange_pair_with(
