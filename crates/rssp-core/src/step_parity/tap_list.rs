@@ -1,4 +1,4 @@
-// Plain-tap rows over layers without toes or holds, for four and eight columns.
+// Plain-tap rows on dance-double over layers without toes or holds.
 //
 // After a tap, one foot rests on the tapped column and the other is on a
 // remaining column or unplaced, so a layer has at most 16 states. Each is named
@@ -7,21 +7,20 @@
 // and geometry. States keep the general loop's insertion order and costs are
 // added in its order, so path ties and rounding stay identical.
 //
-// The table lives in its layout's process-lifetime cache: 16 KiB for doubles and
-// 4 KiB for singles, built once, immutable, and read without locks.
+// The table lives in its layout's process-lifetime cache: 16 KiB, built once,
+// immutable, and read without locks.
 use super::{
     DOUBLESTEP_WEIGHT, FOOT_MASKS, INVALID_COLUMN, LayerLink, MAX_COLUMNS, NUM_FEET, Row,
     SIDESWITCH_WEIGHT, SPIN_WEIGHT, StageLayout, StepParityGenerator, StepParityNode, TAP_FEET,
     calc_facing_cost, foot_idx, layout_cols, layout_movement_cost, spin_class, state_from_key,
     state_new, tap_footswitch_cost, tap_jack_cost,
 };
-use super::{SINGLE_PRED_SHIFT, SINGLE_STATE_MASK, tap_run};
 
 pub(super) const TAP_SLOTS: usize = 2 * MAX_COLUMNS;
 // Shorter gaps could overflow the movement cost. They take the general loop.
 const MIN_ELAPSED: f32 = 1.0e-6;
 // Far above any reachable path cost, and low enough that sums stay finite.
-const MAX_ENTRY_COST: f32 = 1.0e30;
+pub(super) const MAX_ENTRY_COST: f32 = 1.0e30;
 
 // Step codes 0..=7 name the moved foot's previous column.
 const CODE_UNPLACED: usize = 8;
@@ -31,8 +30,8 @@ const STEP_CODES: usize = 16;
 #[derive(Clone, Copy, Default)]
 pub(super) struct TapEdge {
     /// Doublestep, facing, spin, and sideswitch costs.
-    pub(super) cost: f32,
-    pub(super) slot: u8,
+    cost: f32,
+    slot: u8,
     code: u8,
     // Whether the foot replaces the other foot on the tapped column.
     switch: bool,
@@ -141,12 +140,16 @@ pub(super) const fn is_plain_tap(row: &Row) -> bool {
         && row.hold_mask | row.mine_mask | row.fake_mine_mask == 0
 }
 
+/// Whether movement over this time has a finite, nonnegative cost.
+#[inline(always)]
+pub(super) fn solvable_gap(elapsed: f32) -> bool {
+    (MIN_ELAPSED..f32::INFINITY).contains(&elapsed)
+}
+
 /// Whether tabulated edges cover the tap on `row` after `last`.
 #[inline(always)]
 pub(super) fn continues_run(row: &Row, last: &Row) -> bool {
-    is_plain_tap(row)
-        && !last.has_live_hold
-        && (MIN_ELAPSED..f32::INFINITY).contains(&(row.second - last.second))
+    is_plain_tap(row) && !last.has_live_hold && solvable_gap(row.second - last.second)
 }
 
 /// Slow taps charge a footswitch between the fixed costs and the sideswitch.
@@ -179,11 +182,7 @@ struct TapLayer {
 }
 
 // Names each state of the last solved layer, unless one needs the general loop.
-fn read_layer<const COLS: usize>(
-    g: &StepParityGenerator,
-    prev_start: usize,
-    last_col: usize,
-) -> Option<TapLayer> {
+fn read_layer(g: &StepParityGenerator, prev_start: usize, last_col: usize) -> Option<TapLayer> {
     let mut layer = TapLayer {
         slots: [0; LISTED_SLOTS],
         costs: [0.0; TAP_SLOTS],
@@ -193,12 +192,8 @@ fn read_layer<const COLS: usize>(
         return None;
     }
     for (index, link) in g.prev_links.iter().enumerate() {
-        let key = if COLS == 4 {
-            g.single_nodes[prev_start + index] & SINGLE_STATE_MASK
-        } else {
-            g.double_nodes[prev_start + index].state_key
-        };
-        let feet = state_from_key::<COLS>(key).where_the_feet_are;
+        let key = g.double_nodes[prev_start + index].state_key;
+        let feet = state_from_key::<MAX_COLUMNS>(key).where_the_feet_are;
         let foot = usize::from(key >> 24 != 1);
         let other = feet[foot_idx(TAP_FEET[1 - foot])];
         let slot = foot * MAX_COLUMNS
@@ -216,34 +211,31 @@ fn read_layer<const COLS: usize>(
     Some(layer)
 }
 
-/// Solves consecutive plain taps after row `start - 1`, which must be a plain tap
-/// solved into the layer at `prev_start`. Returns the first unsolved row, the
-/// start of the last layer, and for singles the shape that lets a run take over.
-pub(super) fn solve_taps<const COLS: usize>(
+/// Solves consecutive plain taps from row `start` on if they continue a plain tap
+/// solved into the layer at `prev_start`. Returns the first unsolved row and the
+/// start of the last layer.
+pub(super) fn solve_taps(
     g: &mut StepParityGenerator,
     start: usize,
     mut prev_start: usize,
-) -> Option<(usize, usize, Option<usize>)> {
-    let mut last = &g.rows[start - 1];
-    let mut last_col = last.note_mask.trailing_zeros() as usize % COLS;
-    let mut layer = read_layer::<COLS>(g, prev_start, last_col)?;
-    let shape_of = |layer: &TapLayer, col: usize| {
-        let table = g.tap_table.filter(|_| COLS == 4)?;
-        let slots = <&[u8; tap_run::TAP_LAYER]>::try_from(&layer.slots[..layer.len]).ok()?;
-        tap_run::find_shape(table, col, slots)
-    };
-    let mut shape = shape_of(&layer, last_col);
+) -> Option<(usize, usize)> {
+    let mut last = &g.rows[start.checked_sub(1)?];
+    if !is_plain_tap(last) || !continues_run(&g.rows[start], last) {
+        return None;
+    }
+    let mut last_col = last.note_mask.trailing_zeros() as usize % MAX_COLUMNS;
+    let mut layer = read_layer(g, prev_start, last_col)?;
     let mut solved = start;
 
     for row in &g.rows[start..] {
-        if shape.is_some() || !continues_run(row, last) {
+        if !continues_run(row, last) {
             break;
         }
         let elapsed = row.second - last.second;
-        let col = row.note_mask.trailing_zeros() as usize % COLS;
-        let edges = &g.tap_edges[last_col * COLS + col];
+        let col = row.note_mask.trailing_zeros() as usize % MAX_COLUMNS;
+        let edges = &g.tap_edges[last_col * MAX_COLUMNS + col];
         let mut step = [0.0; STEP_CODES];
-        for (from, cost) in step.iter_mut().enumerate().take(COLS) {
+        for (from, cost) in step.iter_mut().enumerate().take(MAX_COLUMNS) {
             *cost = layout_movement_cost(g.layout, col, from) / elapsed;
         }
         step[CODE_JACK] = tap_jack_cost(elapsed);
@@ -273,64 +265,35 @@ pub(super) fn solve_taps<const COLS: usize>(
             }
         }
 
-        let next_start = prev_start + layer.len;
         for index in 0..next.len {
             let slot = usize::from(next.slots[index]);
-            let pred = best[slot] as u32;
             next.costs[index] = ranked_cost(best[slot]);
-            let state_key = SLOT_KEYS[col][slot];
-            if COLS == 4 {
-                let delta = (layer.len + index) as u32 - pred;
-                g.single_nodes.push(state_key | delta << SINGLE_PRED_SHIFT);
-            } else {
-                g.double_nodes.push(StepParityNode {
-                    state_key,
-                    pred: prev_start as u32 + pred,
-                });
-            }
+            g.double_nodes.push(StepParityNode {
+                state_key: SLOT_KEYS[col][slot],
+                pred: prev_start as u32 + best[slot] as u32,
+            });
         }
-        (layer, prev_start) = (next, next_start);
-        (last, last_col) = (row, col);
-        shape = shape_of(&layer, col);
+        prev_start += layer.len;
+        (layer, last, last_col) = (next, row, col);
         solved += 1;
     }
 
     g.prev_links.clear();
     let costs = layer.costs[..layer.len].iter();
     g.prev_links.extend(costs.map(|&cost| LayerLink { cost }));
-    Some((solved, prev_start, shape))
+    Some((solved, prev_start))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{dance_double_cache, dance_single_cache};
-    use super::*;
+    use super::super::dance_double_cache;
 
     #[test]
     fn switch_costs_split_exactly() {
-        for cache in [dance_single_cache(), dance_double_cache()] {
-            let edges = cache.tap_edges.as_flattened().as_flattened();
-            for edge in edges.iter().filter(|edge| edge.switch) {
-                assert_eq!(edge.cost.fract(), 0.0);
-                assert!(edge.cost < 4096.0);
-            }
-        }
-    }
-
-    #[test]
-    fn edges_reach_the_states_of_the_general_loop() {
-        for (index, edges) in dance_single_cache().tap_edges.iter().enumerate() {
-            let (last, col) = (index / 4, index % 4);
-            for (slot, pair) in edges.iter().enumerate() {
-                if slot % MAX_COLUMNS >= 4 {
-                    continue;
-                }
-                for (edge, foot) in pair.iter().zip(TAP_FEET) {
-                    let key =
-                        super::super::parity_result_tap_key4(SLOT_KEYS[last][slot], foot, col);
-                    assert_eq!(SLOT_KEYS[col][usize::from(edge.slot)], key);
-                }
-            }
+        let edges = dance_double_cache().tap_edges.as_flattened().as_flattened();
+        for edge in edges.iter().filter(|edge| edge.switch) {
+            assert_eq!(edge.cost.fract(), 0.0);
+            assert!(edge.cost < 4096.0);
         }
     }
 }

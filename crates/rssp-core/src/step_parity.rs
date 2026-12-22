@@ -7,7 +7,11 @@ use crate::timing::{
 
 mod row_step;
 mod tap_list;
+mod tap_row;
 mod tap_run;
+mod tap_tech;
+
+use tap_tech::TapTally;
 
 const INVALID_COLUMN: i8 = -1;
 const CLM_SECOND_INVALID: f32 = -1.0;
@@ -68,7 +72,6 @@ const FEET: [Foot; 4] = [
     Foot::RightToe,
 ];
 const TAP_FEET: [Foot; 2] = [Foot::LeftHeel, Foot::RightHeel];
-const IDLE_FEET: [Foot; 1] = [Foot::None];
 const FOOT_FROM_KEY_BITS: [Foot; 8] = [
     Foot::None,
     Foot::LeftHeel,
@@ -484,14 +487,7 @@ struct RowCostCtx {
     active_mask: u8,
     mine_mask: u8,
     side_mask: u8,
-    multi_active: bool,
     has_hold: bool,
-}
-
-struct TapCostCtx<const COLS: usize> {
-    footswitch: f32,
-    jack: f32,
-    movement: [f32; COLS],
 }
 
 const fn row_new() -> Row {
@@ -517,7 +513,6 @@ const fn row_cost_ctx(row: &Row, layout: &StageLayout) -> RowCostCtx {
         active_mask,
         mine_mask,
         side_mask: active_mask & layout.side_mask,
-        multi_active: active_mask.count_ones() > 1,
         has_hold: row.hold_mask != 0,
     }
 }
@@ -541,26 +536,6 @@ fn tap_jack_cost(elapsed: f32) -> f32 {
         }
     }
     0.0
-}
-
-fn tap_cost_ctx<const COLS: usize>(
-    layout: &StageLayout,
-    hit_col: usize,
-    elapsed: f32,
-) -> TapCostCtx<COLS> {
-    // The target column is fixed for the row, so its possible source columns
-    // need one division each. Every candidate reuses these exact results.
-    let mut movement = [0.0; COLS];
-    if hit_col < COLS {
-        for (from, cost) in movement.iter_mut().enumerate() {
-            *cost = layout_movement_cost(layout, from, hit_col) / elapsed;
-        }
-    }
-    TapCostCtx {
-        footswitch: tap_footswitch_cost(elapsed),
-        jack: tap_jack_cost(elapsed),
-        movement,
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,12 +564,20 @@ struct StateBase4 {
     combined_columns: [Foot; 4],
     where_the_feet_are: [i8; NUM_FEET],
     occupied_mask: u8,
+    // Dense index among the arrangements a state can have, or `NO_ARRANGEMENT`
+    // for keys that repeat a foot or name none.
+    id: u8,
+    spots: u32,
 }
+
+const NO_ARRANGEMENT: u8 = u8::MAX;
 
 const START_BASE4: StateBase4 = StateBase4 {
     combined_columns: [Foot::None; 4],
     where_the_feet_are: [0; NUM_FEET],
     occupied_mask: 0,
+    id: tap_row::START,
+    spots: 0,
 };
 
 const SINGLE_STATE_COUNT: usize = 1 << 12;
@@ -614,62 +597,38 @@ static STATE_BASE4: [StateBase4; SINGLE_STATE_COUNT] = {
         combined_columns: [Foot::None; 4],
         where_the_feet_are: [INVALID_COLUMN; NUM_FEET],
         occupied_mask: 0,
+        id: NO_ARRANGEMENT,
+        spots: 0,
     };
 
     let mut table = [EMPTY; SINGLE_STATE_COUNT];
+    let mut arrangements = 0;
     let mut key = 0usize;
     while key < SINGLE_STATE_COUNT {
         let mut entry = EMPTY;
         let mut column = 0usize;
+        let mut valid = true;
         while column < 4 {
-            let foot = FOOT_FROM_KEY_BITS[(key >> (column * 3)) & 0b111];
+            let bits = (key >> (column * 3)) & 0b111;
+            let foot = FOOT_FROM_KEY_BITS[bits];
             entry.combined_columns[column] = foot;
+            valid &= foot as usize == bits;
             if foot as u8 != Foot::None as u8 {
+                valid &= entry.where_the_feet_are[foot_idx(foot)] == INVALID_COLUMN;
                 entry.where_the_feet_are[foot_idx(foot)] = column as i8;
                 entry.occupied_mask |= 1u8 << column;
+                entry.spots |= row_step::spot(foot_idx(foot), column);
             }
             column += 1;
+        }
+        if valid {
+            entry.id = arrangements;
+            arrangements += 1;
         }
         table[key] = entry;
         key += 1;
     }
-    table
-};
-
-const SINGLE_TAP_COUNT: usize = SINGLE_STATE_COUNT * 16;
-// Compile-time, process-lifetime single-tap transition table. Its 65,536 u16
-// entries are immutable and shared lock-free, with no warmup, miss, allocation,
-// eviction, or destruction work. A lookup replaces the repeated packed-state
-// clears required by every dance-single tap candidate.
-static TAP_BASE4: [u16; SINGLE_TAP_COUNT] = {
-    let mut table = [0u16; SINGLE_TAP_COUNT];
-    let mut key = 0usize;
-    while key < SINGLE_STATE_COUNT {
-        let mut column = 0usize;
-        while column < 4 {
-            let mut foot_index = 0usize;
-            while foot_index < FEET.len() {
-                let foot = FEET[foot_index];
-                let fi = foot_idx(foot);
-                let mut combined = key as u32 & !(0b111 << (column * 3));
-                let previous_col = STATE_BASE4[key].where_the_feet_are[fi];
-                if previous_col != INVALID_COLUMN {
-                    combined &= !(0b111 << (previous_col as usize * 3));
-                }
-                if foot as u8 == Foot::LeftHeel as u8 || foot as u8 == Foot::RightHeel as u8 {
-                    let toe_col = STATE_BASE4[key].where_the_feet_are[fi + 1];
-                    if toe_col != INVALID_COLUMN {
-                        combined &= !(0b111 << (toe_col as usize * 3));
-                    }
-                }
-                combined |= (foot as u32) << (column * 3);
-                table[key * 16 + column * 4 + foot_index] = combined as u16;
-                foot_index += 1;
-            }
-            column += 1;
-        }
-        key += 1;
-    }
+    assert!(arrangements as usize == tap_row::ARRANGEMENTS);
     table
 };
 
@@ -729,62 +688,6 @@ struct LayerLink {
 }
 
 // --- Cost Calculations (free functions to avoid borrow issues) ---
-
-#[allow(clippy::fn_params_excessive_bools)] // Hot flags stay in registers.
-fn calc_tap_cost<const COLS: usize>(
-    initial_hit: Foot,
-    initial_col: i8,
-    moved_foot: Foot,
-    side_hit: bool,
-    left_moved_not_holding: bool,
-    right_moved_not_holding: bool,
-    prev_row_has_live_hold: bool,
-    facing_cost: f32,
-    spin_cost: f32,
-    ctx: &TapCostCtx<COLS>,
-) -> f32 {
-    if moved_foot == Foot::None {
-        return facing_cost + spin_cost;
-    }
-    let moved_idx = foot_idx(moved_foot);
-    let moved_mask = FOOT_MASKS[moved_idx];
-    let moved_left = moved_mask & LEFT_FOOT_MASK != 0;
-    let prev_moved = if moved_left {
-        left_moved_not_holding
-    } else {
-        right_moved_not_holding
-    };
-    let did_jump = left_moved_not_holding && right_moved_not_holding;
-    let jacked = !did_jump && prev_moved && initial_hit == moved_foot;
-
-    let mut cost = 0.0;
-    if !did_jump && !jacked && prev_moved && !prev_row_has_live_hold {
-        cost += DOUBLESTEP_WEIGHT;
-    }
-    cost += facing_cost;
-    cost += spin_cost;
-    if ctx.footswitch != 0.0
-        && initial_hit != Foot::None
-        && initial_hit != moved_foot
-        && initial_hit != OTHER_PART_OF_FOOT[moved_idx]
-    {
-        cost += ctx.footswitch;
-    }
-    if side_hit
-        && initial_hit != moved_foot
-        && initial_hit != Foot::None
-        && moved_mask & FOOT_MASKS[foot_idx(initial_hit)] == 0
-    {
-        cost += SIDESWITCH_WEIGHT;
-    }
-    if jacked {
-        cost += ctx.jack;
-    }
-    if initial_col != INVALID_COLUMN {
-        cost += ctx.movement[initial_col as usize];
-    }
-    cost
-}
 
 fn calc_twisted_foot_cost(layout: &StageLayout, hit: [i8; NUM_FEET]) -> f32 {
     let lh = hit[1];
@@ -866,6 +769,8 @@ struct StepParityGenerator {
     facing_cost4: Option<&'static [f32; SINGLE_STATE_COUNT]>,
     spin_class4: Option<&'static [u8; SINGLE_STATE_COUNT]>,
     tap_edges: &'static [tap_list::TapEdges],
+    tap_states: Option<&'static tap_row::TapStates>,
+    tap_tech: &'static [u8],
     tap_table: Option<&'static tap_run::TapTable>,
     column_count: usize,
     // Backtracking leaves the chosen state of each row in the last `rows.len()`
@@ -886,8 +791,10 @@ fn parity_gen(cache: &'static LayoutCache, reserve_single: bool) -> StepParityGe
     let column_count = layout_cols(&cache.layout);
     let facing_cost4 = (column_count == 4).then(|| facing_cost4(&cache.layout));
     let spin_class4 = (column_count == 4).then(|| spin_class4(&cache.layout));
-    let tap_table =
-        (column_count == 4).then(|| tap_run::tap_table(&cache.layout, &cache.tap_edges));
+    let tap_states = facing_cost4
+        .zip(spin_class4)
+        .map(|(facing, spin)| tap_row::tap_states(&cache.layout, facing, spin));
+    let tap_table = tap_states.map(|states| tap_run::tap_table(&cache.layout, states));
     let single_cap = if reserve_single && column_count == 4 {
         SINGLE_WORK_CAP
     } else {
@@ -900,6 +807,8 @@ fn parity_gen(cache: &'static LayoutCache, reserve_single: bool) -> StepParityGe
         facing_cost4,
         spin_class4,
         tap_edges: &cache.tap_edges,
+        tap_states,
+        tap_tech: &cache.tap_tech,
         tap_table,
         single_nodes: Vec::new(),
         double_nodes: Vec::new(),
@@ -973,78 +882,24 @@ fn parity_reserve(g: &mut StepParityGenerator) {
 }
 
 fn parity_create_rows(g: &mut StepParityGenerator, notes: Vec<IntermediateNoteData>) {
-    let mut counter = row_counter_new();
-
+    let mut build = row_build_new();
     for note in notes {
-        if note.note_type == TapNoteType::Empty {
-            continue;
-        }
-
         if note.note_type == TapNoteType::Mine {
-            let bit = 1u8 << note.col;
-            let mine_on = note.second != 0.0;
-            let mine_i32_on = (note.second as i32) != 0;
-
-            if note.second == counter.last_second && !g.rows.is_empty() {
-                if note.fake {
-                    if mine_on {
-                        counter.next_fake_mine_mask |= bit;
-                    } else {
-                        counter.next_fake_mine_mask &= !bit;
-                    }
-                } else {
-                    if mine_on {
-                        counter.next_mine_mask |= bit;
-                    } else {
-                        counter.next_mine_mask &= !bit;
-                    }
-                    if mine_i32_on {
-                        counter.next_mine_i32_mask |= bit;
-                    } else {
-                        counter.next_mine_i32_mask &= !bit;
-                    }
-                }
-            } else if note.fake {
-                if mine_on {
-                    counter.fake_mine_mask |= bit;
-                } else {
-                    counter.fake_mine_mask &= !bit;
-                }
-            } else {
-                if mine_on {
-                    counter.mine_mask |= bit;
-                } else {
-                    counter.mine_mask &= !bit;
-                }
-                if mine_i32_on {
-                    counter.mine_i32_mask |= bit;
-                } else {
-                    counter.mine_i32_mask &= !bit;
-                }
-            }
+            push_mine(g, &mut build, note.col, note.second, note.fake);
+        }
+        if note.fake || matches!(note.note_type, TapNoteType::Empty | TapNoteType::Mine) {
             continue;
         }
-
-        if note.fake {
-            continue;
-        }
-
-        if counter.last_second != note.second {
-            if counter.last_second != CLM_SECOND_INVALID {
-                parity_flush_row(g, &counter);
-            }
-            row_counter_reset(&mut counter, note.second, note.beat);
-        }
-
-        let col = note.col;
-        let is_hold = note.note_type == TapNoteType::HoldHead;
-        row_counter_add_note(&mut counter, col, note.note_type != TapNoteType::Lift);
-        if is_hold {
-            counter.hold_ends[col] = note.beat + note.hold_length;
-            counter.has_hold_ends = true;
-        }
+        let hold_end = if note.note_type == TapNoteType::HoldHead {
+            note.beat + note.hold_length
+        } else {
+            HOLD_END_NONE
+        };
+        let counts_for_placement = note.note_type != TapNoteType::Lift;
+        open_row(g, &mut build, note.second, note.beat);
+        push_note(g, &mut build, note.col, hold_end, counts_for_placement);
     }
-    parity_flush_row(g, &counter);
+    close_row(g, &mut build);
 }
 
 #[inline(always)]
@@ -1053,91 +908,74 @@ fn row_quantized(beat_raw: f32) -> (i32, f32) {
     (row_i32, row_i32 as f32 / ROWS_PER_BEAT as f32)
 }
 
+// Rows are read as one word with a byte per column, zero where nothing is placed.
+const BLANK_WORD: u64 = u64::from_ne_bytes([b'0'; MAX_COLUMNS]);
+const TAP_WORD: u64 = 0x0101_0101_0101_0101;
+
 #[inline(always)]
-fn row_nonzero_mask<const LANES: usize>(row: &[u8; LANES], cols: usize) -> u8 {
-    if cols == 4 {
-        return u8::from(row[0] != b'0')
-            | (u8::from(row[1] != b'0') << 1)
-            | (u8::from(row[2] != b'0') << 2)
-            | (u8::from(row[3] != b'0') << 3);
-    }
-    if cols == 8 {
-        return u8::from(row[0] != b'0')
-            | (u8::from(row[1] != b'0') << 1)
-            | (u8::from(row[2] != b'0') << 2)
-            | (u8::from(row[3] != b'0') << 3)
-            | (u8::from(row[4] != b'0') << 4)
-            | (u8::from(row[5] != b'0') << 5)
-            | (u8::from(row[6] != b'0') << 6)
-            | (u8::from(row[7] != b'0') << 7);
-    }
-
-    let mut mask = 0u8;
-    let mut c = 0usize;
-    while c < cols {
-        mask |= u8::from(row[c] != b'0') << c;
-        c += 1;
-    }
-    mask
-}
-#[derive(Clone, Copy)]
-struct SparseHoldHead {
-    row: usize,
-    end: f32,
-    col: u8,
+fn row_word<const LANES: usize>(row: &[u8; LANES]) -> u64 {
+    let len = LANES.min(MAX_COLUMNS);
+    let mut bytes = [b'0'; MAX_COLUMNS];
+    bytes[..len].copy_from_slice(&row[..len]);
+    u64::from_le_bytes(bytes) ^ BLANK_WORD
 }
 
-fn fill_sparse_hold_heads<const LANES: usize>(
+#[inline(always)]
+const fn is_tap_word(word: u64) -> bool {
+    word & !TAP_WORD == 0
+}
+
+/// The columns of a word whose bytes are all zero or one.
+#[inline(always)]
+const fn tap_columns(word: u64) -> u8 {
+    (word.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
+
+/// The columns of a word's nonzero bytes.
+#[inline(always)]
+const fn word_columns(word: u64) -> u8 {
+    tap_columns((((word & 0x7f7f_7f7f_7f7f_7f7f) + 0x7f7f_7f7f_7f7f_7f7f) | word) >> 7 & TAP_WORD)
+}
+
+/// Lists the end beat of every hold head in row and column order, or
+/// `HOLD_END_NONE` for heads that never end.
+fn fill_hold_ends<const LANES: usize>(
     rows: &[[u8; LANES]],
     row_to_beat: &[f32],
-    cols: usize,
-    out: &mut Vec<SparseHoldHead>,
+    out: &mut Vec<f32>,
 ) {
     out.clear();
-    if cols == 0 || cols > 8 {
-        return;
-    }
-    let copy_len = cols.min(LANES);
     if out.capacity() == 0 {
-        let head_count = rows
-            .iter()
-            .flat_map(|row| row.iter().take(copy_len))
-            .filter(|&&ch| matches!(ch, b'2' | b'4'))
-            .count();
-        out.reserve(head_count);
+        let notes = rows.as_flattened().iter();
+        out.reserve(notes.filter(|&&ch| matches!(ch, b'2' | b'4')).count());
     }
-    let mut hold_start_idx = [usize::MAX; MAX_COLUMNS];
-    let mut hold_start_row = [0i32; MAX_COLUMNS];
-    let mut hold_start_beat = [0.0f32; MAX_COLUMNS];
+    let mut open = 0u8;
+    let mut heads = [(0usize, 0i32, 0.0f32); MAX_COLUMNS];
 
     for (idx, row) in rows.iter().enumerate() {
-        let mut nonzero_mask = row_nonzero_mask(row, copy_len);
-        if nonzero_mask == 0 {
+        let word = row_word(row);
+        if is_tap_word(word) {
+            open &= !tap_columns(word);
             continue;
         }
         let (row_i32, beat) = row_quantized(row_to_beat[idx]);
-        while nonzero_mask != 0 {
-            let c = nonzero_mask.trailing_zeros() as usize;
-            nonzero_mask &= nonzero_mask - 1;
+        let mut mask = word_columns(word);
+        while mask != 0 {
+            let c = mask.trailing_zeros() as usize;
+            let bit = 1u8 << c;
+            mask &= mask - 1;
             match row[c] {
-                b'1' | b'L' | b'M' | b'F' => hold_start_idx[c] = usize::MAX,
+                b'1' | b'L' | b'M' | b'F' => open &= !bit,
                 b'2' | b'4' => {
-                    hold_start_idx[c] = out.len();
-                    hold_start_row[c] = row_i32;
-                    hold_start_beat[c] = beat;
-                    out.push(SparseHoldHead {
-                        row: idx,
-                        end: HOLD_END_NONE,
-                        col: c as u8,
-                    });
+                    open |= bit;
+                    heads[c] = (out.len(), row_i32, beat);
+                    out.push(HOLD_END_NONE);
                 }
-                b'3' => {
-                    let start_idx = hold_start_idx[c];
-                    if start_idx != usize::MAX {
-                        let len = (row_i32 - hold_start_row[c]) as f32 / ROWS_PER_BEAT as f32;
-                        out[start_idx].end = hold_start_beat[c] + len;
-                        hold_start_idx[c] = usize::MAX;
-                    }
+                b'3' if open & bit != 0 => {
+                    let (head, start_row, start_beat) = heads[c];
+                    let len = (row_i32 - start_row) as f32 / ROWS_PER_BEAT as f32;
+                    out[head] = start_beat + len;
+                    open &= !bit;
                 }
                 _ => {}
             }
@@ -1145,285 +983,85 @@ fn fill_sparse_hold_heads<const LANES: usize>(
     }
 }
 
-#[inline(always)]
-fn sparse_hold_end(heads: &[SparseHoldHead], cursor: &mut usize, row: usize, col: usize) -> f32 {
-    while let Some(head) = heads.get(*cursor) {
-        let key = (head.row, usize::from(head.col));
-        if key < (row, col) {
-            *cursor += 1;
-            continue;
-        }
-        if key == (row, col) {
-            *cursor += 1;
-            return head.end;
-        }
-        break;
-    }
-    HOLD_END_NONE
-}
-
-#[inline(always)]
-fn parity_push_mine(
-    g: &mut StepParityGenerator,
-    counter: &mut RowCounter,
-    col: usize,
-    second: f32,
-    fake: bool,
-) {
-    let bit = 1u8 << col;
-    let mine_on = second != 0.0;
-    let mine_i32_on = (second as i32) != 0;
-
-    if second == counter.last_second && !g.rows.is_empty() {
-        if fake {
-            if mine_on {
-                counter.next_fake_mine_mask |= bit;
-            } else {
-                counter.next_fake_mine_mask &= !bit;
-            }
-        } else {
-            if mine_on {
-                counter.next_mine_mask |= bit;
-            } else {
-                counter.next_mine_mask &= !bit;
-            }
-            if mine_i32_on {
-                counter.next_mine_i32_mask |= bit;
-            } else {
-                counter.next_mine_i32_mask &= !bit;
-            }
-        }
-    } else if fake {
-        if mine_on {
-            counter.fake_mine_mask |= bit;
-        } else {
-            counter.fake_mine_mask &= !bit;
-        }
-    } else {
-        if mine_on {
-            counter.mine_mask |= bit;
-        } else {
-            counter.mine_mask &= !bit;
-        }
-        if mine_i32_on {
-            counter.mine_i32_mask |= bit;
-        } else {
-            counter.mine_i32_mask &= !bit;
-        }
-    }
-}
-
-#[inline(always)]
-fn parity_push_note(
-    g: &mut StepParityGenerator,
-    counter: &mut RowCounter,
-    col: usize,
-    beat: f32,
-    second: f32,
-    hold_end: f32,
-    counts_for_placement: bool,
-) {
-    if counter.last_second != second {
-        if counter.last_second != CLM_SECOND_INVALID {
-            parity_flush_row(g, counter);
-        }
-        row_counter_reset(counter, second, beat);
-    }
-    row_counter_add_note(counter, col, counts_for_placement);
-    if hold_end != HOLD_END_NONE {
-        counter.hold_ends[col] = hold_end;
-        counter.has_hold_ends = true;
-    }
-}
-
-fn parity_create_no_hold_rows<const LANES: usize>(
-    g: &mut StepParityGenerator,
-    rows: &[[u8; LANES]],
-    row_to_beat: &[f32],
-    timing: &TimingData,
-    cols: usize,
-) {
-    if timing_fakes(timing).is_empty() {
-        if let Some(fixed) = fixed_timing_parts(timing)
-            && parity_create_tap_rows_fixed(g, rows, row_to_beat, cols, fixed)
-        {
-            return;
-        }
-        parity_create_rows_no_holds::<LANES, false>(g, rows, row_to_beat, timing, cols);
-    } else {
-        parity_create_rows_no_holds::<LANES, true>(g, rows, row_to_beat, timing, cols);
-    }
-}
-#[inline(always)]
-fn tap_only_mask<const LANES: usize>(row: &[u8; LANES], cols: usize) -> Option<u8> {
-    let mut mask = 0u8;
-    let mut c = 0usize;
-    while c < cols {
-        match row[c] {
-            b'0' => {}
-            b'1' => mask |= 1u8 << c,
-            _ => return None,
-        }
-        c += 1;
-    }
-    Some(mask)
-}
-
+/// Builds the rows of a chart with one constant tempo and nothing but taps, or
+/// clears them and returns false for any other note.
 fn parity_create_tap_rows_fixed<const LANES: usize>(
     g: &mut StepParityGenerator,
     rows: &[[u8; LANES]],
     row_to_beat: &[f32],
-    cols: usize,
     fixed: FixedTimingParts,
 ) -> bool {
-    let copy_len = cols.min(LANES);
     for (idx, row) in rows.iter().enumerate() {
-        let Some(mask) = tap_only_mask(row, copy_len) else {
+        let word = row_word(row);
+        if !is_tap_word(word) {
             g.rows.clear();
             return false;
-        };
-        if mask == 0 {
+        }
+        if word == 0 {
             continue;
         }
 
         let (row_i32, beat) = row_quantized(row_to_beat[idx]);
-        let mut out = row_new();
-        out.second = fixed_row_time(fixed, row_i32);
-        out.beat = beat;
-        out.note_count = mask.count_ones() as u8;
-        out.note_mask = mask;
-        out.tech_mask = mask;
-        g.rows.push(out);
+        g.rows
+            .push(tap_row(word, fixed_row_time(fixed, row_i32), beat));
     }
     true
 }
-fn parity_create_rows_sparse<const LANES: usize>(
+
+/// Builds the rows of any chart. Every hold head takes the next of `hold_ends`,
+/// and is ignored without one.
+fn parity_create_timed_rows<const LANES: usize>(
     g: &mut StepParityGenerator,
-    hold_heads: &mut Vec<SparseHoldHead>,
+    hold_ends: &[f32],
     rows: &[[u8; LANES]],
     row_to_beat: &[f32],
     timing: &TimingData,
-    cols: usize,
-    has_holds: bool,
 ) {
-    if !has_holds {
-        hold_heads.clear();
-        parity_create_no_hold_rows(g, rows, row_to_beat, timing, cols);
-        return;
-    }
-
-    fill_sparse_hold_heads(rows, row_to_beat, cols, hold_heads);
-    let mut cursor = 0;
-    if timing_fakes(timing).is_empty() {
-        parity_create_rows_holds_with::<LANES, false>(
-            g,
-            rows,
-            row_to_beat,
-            timing,
-            cols,
-            |idx, col| sparse_hold_end(hold_heads, &mut cursor, idx, col),
-        );
-    } else {
-        parity_create_rows_holds_with::<LANES, true>(
-            g,
-            rows,
-            row_to_beat,
-            timing,
-            cols,
-            |idx, col| sparse_hold_end(hold_heads, &mut cursor, idx, col),
-        );
-    }
-}
-
-fn parity_create_rows_holds_with<const LANES: usize, const HAS_FAKES: bool>(
-    g: &mut StepParityGenerator,
-    rows: &[[u8; LANES]],
-    row_to_beat: &[f32],
-    timing: &TimingData,
-    cols: usize,
-    mut get_hold_end: impl FnMut(usize, usize) -> f32,
-) {
-    let mut counter = row_counter_new();
-    let copy_len = cols.min(LANES);
+    let mut build = row_build_new();
+    let mut hold_ends = hold_ends.iter();
+    let has_fakes = !timing_fakes(timing).is_empty();
     let fixed = fixed_timing_parts(timing);
     let mut time_cursor = BeatTimeCursorF32::new(timing);
     let mut fake_cursor = FakeRowCursor::new(timing);
 
     for (idx, row) in rows.iter().enumerate() {
-        let mut nonzero_mask = row_nonzero_mask(row, copy_len);
-        if nonzero_mask == 0 {
+        let word = row_word(row);
+        if word == 0 {
             continue;
         }
         let (row_i32, beat) = row_quantized(row_to_beat[idx]);
         let second = time_for_parity_row(&mut time_cursor, fixed, row_i32, beat);
-        let row_fake = HAS_FAKES && fake_cursor.is_fake(row_i32);
-
-        while nonzero_mask != 0 {
-            let c = nonzero_mask.trailing_zeros() as usize;
-            nonzero_mask &= nonzero_mask - 1;
-            let ch = row[c];
-            if ch == b'1' {
-                if !row_fake {
-                    parity_push_note(g, &mut counter, c, beat, second, HOLD_END_NONE, true);
-                }
-                continue;
+        let row_fake = has_fakes && fake_cursor.is_fake(row_i32);
+        if is_tap_word(word) {
+            if !row_fake {
+                push_taps(g, &mut build, word, second, beat);
             }
-            match ch {
-                b'M' => parity_push_mine(g, &mut counter, c, second, row_fake),
-                b'L' if !row_fake => {
-                    parity_push_note(g, &mut counter, c, beat, second, HOLD_END_NONE, false);
-                }
-                b'2' | b'4' => {
-                    let hold_end = get_hold_end(idx, c);
-                    if !row_fake && hold_end != HOLD_END_NONE {
-                        parity_push_note(g, &mut counter, c, beat, second, hold_end, true);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    parity_flush_row(g, &counter);
-}
-
-fn parity_create_rows_no_holds<const LANES: usize, const HAS_FAKES: bool>(
-    g: &mut StepParityGenerator,
-    rows: &[[u8; LANES]],
-    row_to_beat: &[f32],
-    timing: &TimingData,
-    cols: usize,
-) {
-    let mut counter = row_counter_new();
-    let copy_len = cols.min(LANES);
-    let fixed = fixed_timing_parts(timing);
-    let mut time_cursor = BeatTimeCursorF32::new(timing);
-    let mut fake_cursor = FakeRowCursor::new(timing);
-
-    for (idx, row) in rows.iter().enumerate() {
-        let mut nonzero_mask = row_nonzero_mask(row, copy_len);
-        if nonzero_mask == 0 {
             continue;
         }
-        let (row_i32, beat) = row_quantized(row_to_beat[idx]);
-        let second = time_for_parity_row(&mut time_cursor, fixed, row_i32, beat);
-        let row_fake = HAS_FAKES && fake_cursor.is_fake(row_i32);
 
-        while nonzero_mask != 0 {
-            let c = nonzero_mask.trailing_zeros() as usize;
-            nonzero_mask &= nonzero_mask - 1;
-            match row[c] {
-                b'1' if !row_fake => {
-                    parity_push_note(g, &mut counter, c, beat, second, HOLD_END_NONE, true);
+        let mut mask = word_columns(word);
+        while mask != 0 {
+            let c = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let hold_end = match row[c] {
+                b'1' | b'L' => HOLD_END_NONE,
+                b'2' | b'4' => match hold_ends.next() {
+                    Some(&end) if end != HOLD_END_NONE => end,
+                    _ => continue,
+                },
+                b'M' => {
+                    push_mine(g, &mut build, c, second, row_fake);
+                    continue;
                 }
-                b'M' => parity_push_mine(g, &mut counter, c, second, row_fake),
-                b'L' if !row_fake => {
-                    parity_push_note(g, &mut counter, c, beat, second, HOLD_END_NONE, false);
-                }
-                _ => {}
+                _ => continue,
+            };
+            if !row_fake {
+                open_row(g, &mut build, second, beat);
+                push_note(g, &mut build, c, hold_end, row[c] != b'L');
             }
         }
     }
-    parity_flush_row(g, &counter);
+    close_row(g, &mut build);
 }
 
 #[inline(always)]
@@ -1463,56 +1101,188 @@ fn rows_have_holds<const LANES: usize>(rows: &[[u8; LANES]], cols: usize) -> boo
 }
 fn parity_analyze_sparse<const LANES: usize>(
     g: &mut StepParityGenerator,
-    hold_heads: &mut Vec<SparseHoldHead>,
+    hold_ends: &mut Vec<f32>,
     rows: &[[u8; LANES]],
     row_to_beat: &[f32],
     timing: &TimingData,
-    cols: usize,
     has_holds: bool,
 ) -> bool {
-    parity_reset(g, cols);
-    let filled = rows.iter().filter(|row| **row != [b'0'; LANES]).count();
-    g.rows.reserve(filled);
-    parity_create_rows_sparse(g, hold_heads, rows, row_to_beat, timing, cols, has_holds);
+    parity_reset(g, LANES);
+    // Counting in `u32`, as wide as a row, keeps this loop dense when vectorized.
+    let is_filled = |row: &[u8; LANES]| u32::from(*row != [b'0'; LANES]);
+    let filled = rows.iter().map(is_filled).sum::<u32>();
+    g.rows.reserve(filled as usize);
+    let fixed = if has_holds {
+        fill_hold_ends(rows, row_to_beat, hold_ends);
+        None
+    } else {
+        hold_ends.clear();
+        fixed_timing_parts(timing).filter(|_| timing_fakes(timing).is_empty())
+    };
+    if !fixed.is_some_and(|fixed| parity_create_tap_rows_fixed(g, rows, row_to_beat, fixed)) {
+        parity_create_timed_rows(g, hold_ends, rows, row_to_beat, timing);
+    }
     parity_reserve(g);
     parity_finish(g)
 }
 
-fn parity_flush_row(g: &mut StepParityGenerator, counter: &RowCounter) {
-    if counter.last_second == CLM_SECOND_INVALID {
-        return;
+// --- Row building ---
+
+/// State carried between notes. The open row, still taking notes at
+/// `last_second`, is the last of `StepParityGenerator::rows`.
+struct RowBuild {
+    last_second: f32,
+    // Hold ends by column for heads in the open row.
+    hold_ends: [f32; MAX_COLUMNS],
+    has_hold_ends: bool,
+    // Mines the next row takes over.
+    mine_mask: u8,
+    mine_i32_mask: u8,
+    fake_mine_mask: u8,
+}
+
+const fn row_build_new() -> RowBuild {
+    RowBuild {
+        last_second: CLM_SECOND_INVALID,
+        hold_ends: [HOLD_END_NONE; MAX_COLUMNS],
+        has_hold_ends: false,
+        mine_mask: 0,
+        mine_i32_mask: 0,
+        fake_mine_mask: 0,
     }
-    let row = parity_build_row(g, counter);
+}
+
+const fn tap_row(word: u64, second: f32, beat: f32) -> Row {
+    let mask = tap_columns(word);
+    let mut row = row_new();
+    row.second = second;
+    row.beat = beat;
+    row.note_count = (word.wrapping_mul(TAP_WORD) >> 56) as u8;
+    row.note_mask = mask;
+    row.tech_mask = mask;
+    row
+}
+
+/// Opens a row unless one is open at the same second.
+#[inline(always)]
+fn open_row(g: &mut StepParityGenerator, build: &mut RowBuild, second: f32, beat: f32) {
+    if build.last_second != second {
+        start_row(g, build, tap_row(0, second, beat));
+    }
+}
+
+#[inline(always)]
+fn start_row(g: &mut StepParityGenerator, build: &mut RowBuild, mut row: Row) {
+    close_row(g, build);
+    build.last_second = row.second;
+    row.mine_mask = std::mem::take(&mut build.mine_mask);
+    row.mine_i32_mask = std::mem::take(&mut build.mine_i32_mask);
+    row.fake_mine_mask = std::mem::take(&mut build.fake_mine_mask);
     g.rows.push(row);
 }
 
-fn parity_build_row(g: &mut StepParityGenerator, counter: &RowCounter) -> Row {
-    let mut row = row_new();
-    row.second = counter.last_second;
-    row.beat = counter.last_beat;
-    row.note_mask = counter.note_mask;
-    row.tech_mask = counter.tech_mask;
-    row.note_count = counter.note_count;
-    row.mine_mask = counter.next_mine_mask;
-    row.mine_i32_mask = counter.next_mine_i32_mask;
-    row.fake_mine_mask = counter.next_fake_mine_mask;
-    if !counter.has_hold_ends && g.last_hold_end < row.beat {
-        return row;
+#[inline(always)]
+fn push_taps(g: &mut StepParityGenerator, build: &mut RowBuild, word: u64, second: f32, beat: f32) {
+    if build.last_second != second {
+        start_row(g, build, tap_row(word, second, beat));
+        return;
     }
+    let mut mask = tap_columns(word);
+    while mask != 0 {
+        push_note(
+            g,
+            build,
+            mask.trailing_zeros() as usize,
+            HOLD_END_NONE,
+            true,
+        );
+        mask &= mask - 1;
+    }
+}
 
-    for c in 0..g.column_count.min(MAX_COLUMNS) {
-        let previous_end = g.active_hold_ends[c];
-        let next_end = counter.hold_ends[c];
-        if previous_end >= row.beat && next_end < 0.0 {
-            row.hold_mask |= 1u8 << c;
-            row.has_live_hold |= previous_end > row.beat;
-        }
-        if next_end >= 0.0 {
-            g.active_hold_ends[c] = next_end;
-            g.last_hold_end = g.last_hold_end.max(next_end);
+/// Adds a note to the open row.
+#[inline(always)]
+fn push_note(
+    g: &mut StepParityGenerator,
+    build: &mut RowBuild,
+    col: usize,
+    hold_end: f32,
+    counts_for_placement: bool,
+) {
+    // No row is open yet if the first notes fall on the invalid second.
+    let Some(row) = g.rows.last_mut() else {
+        return;
+    };
+    let bit = 1u8 << col;
+    // ITGmania stores one note per column in a parity row, so warp-collapsed
+    // same-column notes contribute one note count, not one count per event.
+    row.note_count += u8::from(row.tech_mask & bit == 0);
+    row.tech_mask |= bit;
+    if counts_for_placement {
+        row.note_mask |= bit;
+    }
+    if hold_end != HOLD_END_NONE {
+        build.hold_ends[col] = hold_end;
+        build.has_hold_ends = true;
+    }
+}
+
+/// Adds a mine to the open row if it shares its second, else to the next row.
+/// `ITGmania` also passes mines on to the next row while the first row is open.
+fn push_mine(
+    g: &mut StepParityGenerator,
+    build: &mut RowBuild,
+    col: usize,
+    second: f32,
+    fake: bool,
+) {
+    let has_closed_rows = g.rows.len() > 1;
+    let (mines, mines_i32, fakes) = match g.rows.last_mut() {
+        Some(row) if second == build.last_second && has_closed_rows => (
+            &mut row.mine_mask,
+            &mut row.mine_i32_mask,
+            &mut row.fake_mine_mask,
+        ),
+        _ => (
+            &mut build.mine_mask,
+            &mut build.mine_i32_mask,
+            &mut build.fake_mine_mask,
+        ),
+    };
+    let set = |mask: &mut u8, on: bool| *mask = *mask & !(1 << col) | u8::from(on) << col;
+    if fake {
+        set(fakes, second != 0.0);
+    } else {
+        set(mines, second != 0.0);
+        set(mines_i32, second as i32 != 0);
+    }
+}
+
+/// Settles the holds of the open row, or drops it if it has no valid second.
+#[inline(always)]
+fn close_row(g: &mut StepParityGenerator, build: &mut RowBuild) {
+    if build.last_second == CLM_SECOND_INVALID {
+        g.rows.pop();
+    } else if let Some(row) = g.rows.last_mut()
+        && (build.has_hold_ends || g.last_hold_end >= row.beat)
+    {
+        for c in 0..g.column_count.min(MAX_COLUMNS) {
+            let previous_end = g.active_hold_ends[c];
+            let next_end = build.hold_ends[c];
+            if previous_end >= row.beat && next_end < 0.0 {
+                row.hold_mask |= 1u8 << c;
+                row.has_live_hold |= previous_end > row.beat;
+            }
+            if next_end >= 0.0 {
+                g.active_hold_ends[c] = next_end;
+                g.last_hold_end = g.last_hold_end.max(next_end);
+            }
         }
     }
-    row
+    if build.has_hold_ends {
+        build.hold_ends.fill(HOLD_END_NONE);
+        build.has_hold_ends = false;
+    }
 }
 
 #[inline(always)]
@@ -1563,97 +1333,6 @@ fn parity_set_pred<const COLS: usize>(g: &mut StepParityGenerator, id: usize, pr
     }
 }
 
-// The common dance-single tap case stays separate so its inner loop carries no
-// general hold/mine/double state. This is intentionally one complete DP loop:
-// splitting its map, prune, and update steps would add hot call boundaries.
-fn parity_tap_row4(
-    g: &mut StepParityGenerator,
-    prev_start: usize,
-    start_id: usize,
-    next_start: usize,
-    tap_col: usize,
-    side_hit: bool,
-    elapsed: f32,
-    prev_row_has_live_hold: bool,
-    costs_nonnegative: bool,
-    facing_cost4: &[f32],
-    spin_class4: &[u8],
-) {
-    let cost_ctx = tap_cost_ctx::<SINGLE_COLS>(g.layout, tap_col, elapsed);
-    let feet: &[Foot] = if tap_col < SINGLE_COLS {
-        &TAP_FEET
-    } else {
-        &IDLE_FEET
-    };
-    for j in 0..g.prev_links.len() {
-        let init_id = prev_start + j;
-        let init_key = if init_id == start_id {
-            0
-        } else {
-            parity_state_key::<4>(g, init_id)
-        };
-        let initial = if init_id == start_id {
-            &START_BASE4
-        } else {
-            &STATE_BASE4[init_key as usize & (SINGLE_STATE_COUNT - 1)]
-        };
-        let init_cost = g.prev_links[j].cost;
-        let moved_mask = ((init_key >> 24) & 0x0f) as u8;
-        let holding_mask = ((init_key >> 28) & 0x0f) as u8;
-        let moved_not_holding = moved_mask & !holding_mask;
-        let left_moved = moved_not_holding & LEFT_FOOT_MASK != 0;
-        let right_moved = moved_not_holding & RIGHT_FOOT_MASK != 0;
-
-        for &moved_foot in feet {
-            let key = parity_result_tap_key4(init_key, moved_foot, tap_col);
-            let cost_idx = match row_map_probe::<4, true>(&g.state_map, key) {
-                RowMapProbe::Found(index) => index,
-                RowMapProbe::Vacant(slot) => {
-                    let id = parity_add_node::<4>(g, key);
-                    let index = g.next_links.len();
-                    debug_assert_eq!(id, next_start + index);
-                    g.next_links.push(LayerLink { cost: f32::MAX });
-                    row_map_insert_at::<4, true>(&mut g.state_map, slot, key, index);
-                    index
-                }
-            };
-            let best_cost = g.next_links[cost_idx].cost;
-            if costs_nonnegative && init_cost >= best_cost {
-                continue;
-            }
-            let facing = facing_cost4[key as usize & (SINGLE_STATE_COUNT - 1)];
-            let spin = cached_spin_cost4::<true>(spin_class4, init_key, key);
-            let initial_hit = if moved_foot == Foot::None {
-                Foot::None
-            } else {
-                initial.combined_columns[tap_col]
-            };
-            let initial_col = if moved_foot == Foot::None {
-                INVALID_COLUMN
-            } else {
-                initial.where_the_feet_are[foot_idx(moved_foot)]
-            };
-            let action_cost = calc_tap_cost(
-                initial_hit,
-                initial_col,
-                moved_foot,
-                side_hit,
-                left_moved,
-                right_moved,
-                prev_row_has_live_hold,
-                facing,
-                spin,
-                &cost_ctx,
-            );
-            let cost = init_cost + action_cost;
-            if cost < best_cost {
-                g.next_links[cost_idx].cost = cost;
-                parity_set_pred::<4>(g, next_start + cost_idx, init_id as u32);
-            }
-        }
-    }
-}
-
 // Bounds the distinct dance-single states after a row. Each placement fixes the
 // active columns, and a held foot differs only in whether it had to move there.
 const fn single_layer_bound(active_mask: u8, hold_mask: u8, perm_count: usize) -> usize {
@@ -1666,8 +1345,6 @@ const fn single_layer_bound(active_mask: u8, hold_mask: u8, perm_count: usize) -
 #[allow(clippy::too_many_lines)]
 fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usize> {
     debug_assert_eq!(g.column_count, COLS);
-    let facing_cost4 = g.facing_cost4.map_or(&[][..], |costs| &costs[..]);
-    let spin_class4 = g.spin_class4.map_or(&[][..], |classes| &classes[..]);
     let start_id = parity_add_node::<COLS>(g, 0);
     let mut prev_start = start_id;
     g.prev_links.clear();
@@ -1675,46 +1352,31 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
     g.next_links.clear();
 
     let mut prev_second = g.rows.first().map_or(-1.0, |r| r.second - 1.0);
-    let mut after_tap = false;
+    let mut steps = row_step::RowSteps::default();
     let mut i = 0;
 
     while i < g.rows.len() {
-        if std::mem::take(&mut after_tap)
-            && let Some((next, start, shape)) = tap_list::solve_taps::<COLS>(g, i, prev_start)
-        {
-            let mut solved = next;
-            prev_start = start;
-            if let (Some(table), Some(shape)) = (g.tap_table, shape) {
-                solved = tap_run::solve_tap_run(g, table, shape, next);
-                if solved > next {
-                    prev_start = g.single_nodes.len() - tap_run::TAP_LAYER;
-                }
-            }
-            if solved > i {
-                i = solved;
-                prev_second = g.rows[i - 1].second;
-                continue;
-            }
+        let row = g.rows[i];
+        let elapsed = row.second - prev_second;
+        let taps = if COLS == 4 {
+            tap_row::solve_taps(g, i, prev_start, elapsed)
+        } else {
+            tap_list::solve_taps(g, i, prev_start)
+        };
+        if let Some((solved, start)) = taps {
+            (i, prev_start) = (solved, start);
+            prev_second = g.rows[i - 1].second;
+            continue;
         }
-        let row_second = g.rows[i].second;
-        let hold_mask = g.rows[i].hold_mask;
-        let elapsed = row_second - prev_second;
-        prev_second = row_second;
-        let costs_nonnegative = elapsed >= 0.0;
+        prev_second = row.second;
         let prev_row_has_live_hold = i > 0 && row_has_live_hold(&g.rows[i - 1]);
 
-        let row = g.rows[i];
         let row_ctx = row_cost_ctx(&row, g.layout);
-        let active_mask = row_ctx.active_mask;
-        let direct_tap = COLS == 4
-            && row_ctx.mine_mask == 0
-            && !row_ctx.has_hold
-            && !row_ctx.multi_active
-            && row.note_count < 2;
         let placements = g.placements.for_row(&row);
         let estimate = g.prev_links.len().saturating_mul(placements.len());
         let layer_estimate = if COLS == 4 {
-            estimate.min(single_layer_bound(active_mask, hold_mask, placements.len()))
+            let bound = single_layer_bound(row_ctx.active_mask, row.hold_mask, placements.len());
+            estimate.min(bound)
         } else {
             estimate
         };
@@ -1723,38 +1385,23 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
         row_map_reset::<COLS, true>(&mut g.state_map, layer_estimate);
         g.next_links.reserve(layer_estimate);
 
-        if direct_tap {
-            parity_tap_row4(
-                g,
-                prev_start,
-                start_id,
-                next_start,
-                active_mask.trailing_zeros() as usize,
-                row_ctx.side_mask != 0,
-                elapsed,
-                prev_row_has_live_hold,
-                costs_nonnegative,
-                facing_cost4,
-                spin_class4,
-            );
+        let solve = if row_ctx.has_hold || row_ctx.mine_mask != 0 {
+            row_step::solve_row::<COLS, false>
         } else {
-            let solve = if tap_list::is_plain_tap(&row) {
-                row_step::solve_row::<COLS, true>
-            } else {
-                row_step::solve_row::<COLS, false>
-            };
-            solve(
-                g,
-                placements,
-                prev_start,
-                start_id,
-                next_start,
-                &row,
-                row_ctx,
-                elapsed,
-                prev_row_has_live_hold,
-            );
-        }
+            row_step::solve_row::<COLS, true>
+        };
+        solve(
+            g,
+            &mut steps,
+            placements,
+            prev_start,
+            start_id,
+            next_start,
+            &row,
+            row_ctx,
+            elapsed,
+            prev_row_has_live_hold,
+        );
 
         if COLS == 4 {
             assert!(
@@ -1766,7 +1413,6 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
         prev_start = next_start;
         std::mem::swap(&mut g.prev_links, &mut g.next_links);
         i += 1;
-        after_tap = tap_list::is_plain_tap(&row);
     }
 
     g.prev_links
@@ -1774,19 +1420,6 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
         .enumerate()
         .min_by(|(_, a), (_, b)| a.cost.total_cmp(&b.cost))
         .map(|(index, _)| prev_start + index)
-}
-
-#[inline(always)]
-fn parity_result_tap_key4(initial_key: u32, foot: Foot, hit_col: usize) -> u32 {
-    if hit_col >= SINGLE_COLS || foot == Foot::None {
-        return initial_key & (SINGLE_STATE_COUNT - 1) as u32;
-    }
-
-    let fi = foot_idx(foot);
-    let moved_mask = FOOT_MASKS[fi];
-    let base = initial_key as usize & (SINGLE_STATE_COUNT - 1);
-    let combined = u32::from(TAP_BASE4[base * 16 + hit_col * 4 + fi - 1]);
-    combined | (u32::from(moved_mask) << 24)
 }
 
 fn parity_backtrack<const COLS: usize>(g: &mut StepParityGenerator, mut cur: usize) -> bool {
@@ -1840,73 +1473,6 @@ fn parity_backtrack<const COLS: usize>(g: &mut StepParityGenerator, mut cur: usi
 fn chosen_keys(g: &StepParityGenerator) -> &[u32] {
     let start = g.single_nodes.len().checked_sub(g.rows.len());
     start.map_or(&[], |start| &g.single_nodes[start..])
-}
-
-// --- RowCounter ---
-
-struct RowCounter {
-    note_count: u8,
-    note_mask: u8,
-    tech_mask: u8,
-    hold_ends: [f32; MAX_COLUMNS],
-    has_hold_ends: bool,
-    mine_mask: u8,
-    mine_i32_mask: u8,
-    fake_mine_mask: u8,
-    next_mine_mask: u8,
-    next_mine_i32_mask: u8,
-    next_fake_mine_mask: u8,
-    last_second: f32,
-    last_beat: f32,
-}
-
-const fn row_counter_new() -> RowCounter {
-    RowCounter {
-        note_count: 0,
-        note_mask: 0,
-        tech_mask: 0,
-        hold_ends: [HOLD_END_NONE; MAX_COLUMNS],
-        has_hold_ends: false,
-        mine_mask: 0,
-        mine_i32_mask: 0,
-        fake_mine_mask: 0,
-        next_mine_mask: 0,
-        next_mine_i32_mask: 0,
-        next_fake_mine_mask: 0,
-        last_second: CLM_SECOND_INVALID,
-        last_beat: CLM_SECOND_INVALID,
-    }
-}
-
-fn row_counter_reset(c: &mut RowCounter, second: f32, beat: f32) {
-    c.last_second = second;
-    c.last_beat = beat;
-    c.next_mine_mask = c.mine_mask;
-    c.next_mine_i32_mask = c.mine_i32_mask;
-    c.next_fake_mine_mask = c.fake_mine_mask;
-    c.note_count = 0;
-    c.note_mask = 0;
-    c.tech_mask = 0;
-    if c.has_hold_ends {
-        c.hold_ends.fill(HOLD_END_NONE);
-        c.has_hold_ends = false;
-    }
-    c.mine_mask = 0;
-    c.mine_i32_mask = 0;
-    c.fake_mine_mask = 0;
-}
-
-fn row_counter_add_note(c: &mut RowCounter, col: usize, counts_for_placement: bool) {
-    let bit = 1u8 << col;
-    // ITGmania stores one note per column in a parity row, so warp-collapsed
-    // same-column notes contribute one note count, not one count per event.
-    if c.tech_mask & bit == 0 {
-        c.note_count = c.note_count.saturating_add(1);
-    }
-    c.tech_mask |= bit;
-    if counts_for_placement {
-        c.note_mask |= bit;
-    }
 }
 
 // --- Permutation ---
@@ -2015,68 +1581,73 @@ const fn key_foot(key: u32, column: usize) -> Foot {
     FOOT_FROM_KEY_BITS[((key >> (column * 3)) & 0b111) as usize]
 }
 
-fn calculate_tech_counts(rows: &[Row], keys: &[u32], layout: &StageLayout) -> TechCounts {
+// Columns of the feet that step on a row.
+#[inline(always)]
+fn hit_positions(key: u32, row: &Row) -> [i8; NUM_FEET] {
+    let mut pos = [INVALID_COLUMN; NUM_FEET];
+    let mut mask = row.tech_mask;
+    while mask != 0 {
+        let column = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let foot = key_foot(key, column);
+        if foot != Foot::None {
+            pos[foot_idx(foot)] = column as i8;
+        }
+    }
+    pos
+}
+
+const fn rows_fit_layout(rows: &[Row], layout: &StageLayout) -> bool {
+    let col_mask = u8::MAX >> (MAX_COLUMNS - layout_cols(layout));
+    let mut index = 0;
+    while index < rows.len() && rows[index].tech_mask & !col_mask == 0 {
+        index += 1;
+    }
+    index == rows.len()
+}
+
+fn calculate_tech_counts(
+    rows: &[Row],
+    keys: &[u32],
+    layout: &StageLayout,
+    tap_tech: &[u8],
+) -> TechCounts {
     let mut out = TechCounts::default();
     if rows.len() < 2 || keys.len() != rows.len() {
         return out;
     }
+    debug_assert!(rows_fit_layout(rows, layout));
 
-    let cols = layout_cols(layout).min(MAX_COLUMNS);
-    let col_mask = u8::MAX >> (MAX_COLUMNS - cols);
-    debug_assert!(rows.iter().all(|row| row.tech_mask & !col_mask == 0));
-
-    let hit_positions = |key: u32, row: &Row| -> [i8; NUM_FEET] {
-        let mut pos = [INVALID_COLUMN; NUM_FEET];
-        let mut m = row.tech_mask;
-        if cols == 4 && row.note_count == 1 {
-            debug_assert!(m.is_power_of_two());
-            let c = m.trailing_zeros() as usize;
-            let foot = key_foot(key, c);
-            if foot != Foot::None {
-                pos[foot_idx(foot)] = c as i8;
-            }
-            return pos;
-        }
-        while m != 0 {
-            let c = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let foot = key_foot(key, c);
-            if foot != Foot::None {
-                pos[foot_idx(foot)] = c as i8;
-            }
-        }
-        pos
-    };
-
-    let mut prev_prev_pos = [INVALID_COLUMN; NUM_FEET];
-    let mut prev_key = keys[0];
-    let mut prev_pos = hit_positions(prev_key, &rows[0]);
-
+    let positions = |i: usize| hit_positions(keys[i], &rows[i]);
+    let mut taps = TapTally::new(layout, tap_tech);
+    taps.count(&rows[0], keys[0], 0.0);
     for i in 1..rows.len() {
         let (curr, prev) = (&rows[i], &rows[i - 1]);
-        let curr_key = keys[i];
-
-        let curr_pos = hit_positions(curr_key, curr);
-
-        // Per-row tech is computed by the shared classifier so the aggregate
-        // counts here and the per-row annotation flags never drift.
+        if taps.count(curr, keys[i], curr.second - prev.second) {
+            continue;
+        }
+        // Other rows, and the taps that settle after them, go through the shared
+        // classifier. It also built the table, so counts here and the per-row
+        // annotation flags never drift.
+        let prev_prev_pos = if i > 1 {
+            positions(i - 2)
+        } else {
+            [INVALID_COLUMN; NUM_FEET]
+        };
         classify_row_tech(
             layout,
             curr,
             prev,
-            curr_key,
-            prev_key,
-            &curr_pos,
-            &prev_pos,
+            keys[i],
+            keys[i - 1],
+            &positions(i),
+            &positions(i - 1),
             &prev_prev_pos,
             i,
             &mut out,
         );
-
-        prev_prev_pos = prev_pos;
-        prev_pos = curr_pos;
-        prev_key = curr_key;
     }
+    out += taps.total();
     out
 }
 
@@ -2323,32 +1894,7 @@ fn collect_annotations_in(
     out.reserve(n);
     let mut counts = TechCounts::default();
 
-    let cols = layout_cols(layout).min(MAX_COLUMNS);
-    let col_mask = u8::MAX >> (MAX_COLUMNS - cols);
-    debug_assert!(rows.iter().all(|row| row.tech_mask & !col_mask == 0));
-
-    let hit_positions = |key: u32, row: &Row| -> [i8; NUM_FEET] {
-        let mut pos = [INVALID_COLUMN; NUM_FEET];
-        let mut m = row.tech_mask;
-        if cols == 4 && row.note_count == 1 {
-            debug_assert!(m.is_power_of_two());
-            let c = m.trailing_zeros() as usize;
-            let foot = key_foot(key, c);
-            if foot != Foot::None {
-                pos[foot_idx(foot)] = c as i8;
-            }
-            return pos;
-        }
-        while m != 0 {
-            let c = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let foot = key_foot(key, c);
-            if foot != Foot::None {
-                pos[foot_idx(foot)] = c as i8;
-            }
-        }
-        pos
-    };
+    debug_assert!(rows_fit_layout(rows, layout));
 
     // Foot assigned to each foot-bearing column (`Foot::None` elsewhere).
     let feet_of = |key: u32, mask: u8| -> [Foot; MAX_COLUMNS] {
@@ -2423,45 +1969,39 @@ fn is_footswitch(prev: Foot, curr: Foot) -> bool {
 // afterwards, so concurrent readers need no locks. Callers may warm it by
 // creating parity scratch at load time; a first-use miss only enumerates the
 // fixed layout in memory and allocates twice (no I/O). Capacity is fixed at 85
-// single or 517 double placements with a range per mask, plus one tap edge table.
+// single or 517 double placements with a range per mask, plus tap edges for doubles.
 // Reads never allocate, miss, evict, or destroy entries. The OS reclaims storage
 // at process teardown.
 struct LayoutCache {
     layout: StageLayout,
     placements: row_step::PlacementTable,
     tap_edges: Box<[tap_list::TapEdges]>,
+    tap_tech: Box<[u8]>,
 }
 
 fn layout_cache_new(layout: StageLayout) -> LayoutCache {
     let placements = row_step::placement_table(&layout);
-    let tap_edges = tap_list::tap_edges(&layout);
+    let tap_edges = if layout_cols(&layout) == MAX_COLUMNS {
+        tap_list::tap_edges(&layout)
+    } else {
+        Box::default()
+    };
+    let tap_tech = tap_tech::tap_tech(&layout);
     LayoutCache {
         layout,
         placements,
         tap_edges,
+        tap_tech,
     }
 }
 
 // Process-lifetime, single-panel-only table initialized with its owning layout.
 // Once warmed it is immutable and lock-free, has 4,096 inline entries, never
 // misses or evicts, performs no heap allocation, and drops at process teardown.
+// Only the arrangements that states can have are computed.
 fn facing_cost4(layout: &StageLayout) -> &'static [f32; SINGLE_STATE_COUNT] {
     static COSTS: OnceLock<[f32; SINGLE_STATE_COUNT]> = OnceLock::new();
-    COSTS.get_or_init(|| {
-        std::array::from_fn(|key| {
-            let base = STATE_BASE4[key];
-            let mut combined_columns = [Foot::None; MAX_COLUMNS];
-            combined_columns[..4].copy_from_slice(&base.combined_columns);
-            let state = State {
-                combined_columns,
-                where_the_feet_are: base.where_the_feet_are,
-                occupied_mask: base.occupied_mask,
-                moved_mask: 0,
-                holding_mask: 0,
-            };
-            calc_facing_cost(layout, &state)
-        })
-    })
+    COSTS.get_or_init(|| by_arrangement(|state| calc_facing_cost(layout, state)))
 }
 
 fn spin_class4(layout: &StageLayout) -> &'static [u8; SINGLE_STATE_COUNT] {
@@ -2471,29 +2011,20 @@ fn spin_class4(layout: &StageLayout) -> &'static [u8; SINGLE_STATE_COUNT] {
     // cycle/allocation harnesses cover its constant lookup and worst-row cost.
     static CLASSES: OnceLock<[u8; SINGLE_STATE_COUNT]> = OnceLock::new();
     CLASSES.get_or_init(|| {
-        std::array::from_fn(|key| {
-            let state = state_from_key::<4>(key as u32);
-            spin_class(layout, &state, false) | (spin_class(layout, &state, true) << 2)
+        by_arrangement(|state| {
+            spin_class(layout, state, false) | (spin_class(layout, state, true) << 2)
         })
     })
 }
 
-#[inline(always)]
-fn cached_spin_cost4<const BRANCHLESS: bool>(
-    classes: &[u8],
-    initial_key: u32,
-    result_key: u32,
-) -> f32 {
-    let initial = classes[initial_key as usize & (SINGLE_STATE_COUNT - 1)] & 0b11;
-    let result = classes[result_key as usize & (SINGLE_STATE_COUNT - 1)] >> 2;
-    let is_spin = initial + result == 3;
-    if BRANCHLESS {
-        [0.0, SPIN_WEIGHT][usize::from(is_spin)]
-    } else if is_spin {
-        SPIN_WEIGHT
-    } else {
-        0.0
-    }
+fn by_arrangement<T: Default>(value: impl Fn(&State) -> T) -> [T; SINGLE_STATE_COUNT] {
+    std::array::from_fn(|key| {
+        if STATE_BASE4[key].id == NO_ARRANGEMENT {
+            T::default()
+        } else {
+            value(&state_from_key::<4>(key as u32))
+        }
+    })
 }
 
 fn dance_single_cache() -> &'static LayoutCache {
@@ -2749,7 +2280,12 @@ fn analyze_notes(
     if !parity_analyze(&mut generator, notes, cols) {
         return TechCounts::default();
     }
-    calculate_tech_counts(&generator.rows, chosen_keys(&generator), generator.layout)
+    calculate_tech_counts(
+        &generator.rows,
+        chosen_keys(&generator),
+        generator.layout,
+        generator.tap_tech,
+    )
 }
 
 fn analyze_core<F>(
@@ -2839,7 +2375,7 @@ pub fn analyze_timing_lanes(
 
 pub struct TimingRowsScratch<const LANES: usize> {
     generator: StepParityGenerator,
-    hold_heads: Vec<SparseHoldHead>,
+    hold_ends: Vec<f32>,
 }
 
 #[must_use]
@@ -2847,7 +2383,7 @@ pub fn timing_rows_scratch<const LANES: usize>() -> Option<TimingRowsScratch<LAN
     let cache = layout_for_lanes(LANES)?;
     Some(TimingRowsScratch {
         generator: parity_gen(cache, true),
-        hold_heads: Vec::new(),
+        hold_ends: Vec::new(),
     })
 }
 
@@ -2868,14 +2404,12 @@ pub fn analyze_timing_rows_known_holds<const LANES: usize>(
     has_holds: bool,
     scratch: &mut TimingRowsScratch<LANES>,
 ) -> TechCounts {
-    let cols = layout_cols(scratch.generator.layout);
     if !parity_analyze_sparse(
         &mut scratch.generator,
-        &mut scratch.hold_heads,
+        &mut scratch.hold_ends,
         rows,
         row_to_beat,
         timing,
-        cols,
         has_holds,
     ) {
         return TechCounts::default();
@@ -2884,6 +2418,7 @@ pub fn analyze_timing_rows_known_holds<const LANES: usize>(
         &scratch.generator.rows,
         chosen_keys(&scratch.generator),
         scratch.generator.layout,
+        scratch.generator.tap_tech,
     )
 }
 
@@ -2948,14 +2483,12 @@ pub fn analyze_and_annotate_timing_rows_known_holds_in<const LANES: usize>(
     out: &mut Vec<RowAnnotation>,
 ) -> TechCounts {
     out.clear();
-    let cols = layout_cols(scratch.generator.layout);
     if !parity_analyze_sparse(
         &mut scratch.generator,
-        &mut scratch.hold_heads,
+        &mut scratch.hold_ends,
         rows,
         row_to_beat,
         timing,
-        cols,
         has_holds,
     ) {
         return TechCounts::default();
@@ -3078,13 +2611,12 @@ mod tests {
     #[test]
     fn hot_storage_stays_compact() {
         assert_eq!(std::mem::size_of::<Row>(), 16);
-        assert_eq!(std::mem::size_of::<StateBase4>(), 10);
+        assert_eq!(std::mem::size_of::<StateBase4>(), 16);
         assert_eq!(std::mem::size_of::<StepParityNode>(), 8);
         assert_eq!(std::mem::size_of::<SingleParityNode>(), 4);
         assert_eq!(std::mem::size_of::<LayerLink>(), 4);
         assert_eq!(std::mem::size_of::<RowMapEntry>(), 8);
-        assert_eq!(std::mem::size_of_val(&STATE_BASE4), 40_960);
-        assert_eq!(std::mem::size_of_val(&TAP_BASE4), 131_072);
+        assert_eq!(std::mem::size_of_val(&STATE_BASE4), 65_536);
         assert_eq!(
             std::mem::size_of_val(facing_cost4(&dance_single_cache().layout)),
             16_384
@@ -3357,20 +2889,20 @@ mod tests {
                     key | (foot as u32) << (column * 3)
                 })
         });
-        let layout = dance_single_layout();
+        let count_tech = |cache: &LayoutCache| {
+            calculate_tech_counts(&rows, &keys, &cache.layout, &cache.tap_tech)
+        };
+        let layout = &dance_single_cache().layout;
 
-        let counts = calculate_tech_counts(&rows, &keys, &layout);
+        let counts = count_tech(dance_single_cache());
         assert_eq!(counts.jacks, 1);
         assert_eq!(counts.doublesteps, 1);
         assert_eq!(counts.brackets, 1);
-        assert_eq!(
-            calculate_tech_counts(&rows, &keys, &dance_double_layout()),
-            counts
-        );
+        assert_eq!(count_tech(dance_double_cache()), counts);
 
         let mut annotations = Vec::new();
         assert_eq!(
-            collect_annotations_in(&rows, &keys, &layout, &mut annotations),
+            collect_annotations_in(&rows, &keys, layout, &mut annotations),
             counts
         );
         assert_eq!(annotations[1].row_tech.jacks, 1);

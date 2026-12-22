@@ -866,11 +866,11 @@ pub fn analyze_patterns_from_rows_with_scratch(
     custom_counts.clear();
     custom_counts.resize(compiled.patterns.len(), 0);
     let mut custom_state = 0u32;
-    let mut anchors = [0u32; 4];
-    let mut mask_history = [0u8; 4];
+    let mut anchor_rows = [0u32; 16];
+    let mut history = 0u32;
     let mut facing = FacingCounter::new(mono_threshold);
 
-    for (idx, row) in rows.iter().enumerate() {
+    for row in rows {
         let mask = note_mask4(row);
         let sym = (mask & 0x0F) as usize;
 
@@ -886,19 +886,22 @@ pub fn analyze_patterns_from_rows_with_scratch(
             }
         }
 
-        if idx >= 4 {
-            let anchor_mask = mask_history[idx & 3] & mask_history[(idx - 2) & 3] & mask;
-            for (column, count) in anchors.iter_mut().enumerate() {
-                *count += u32::from(anchor_mask & (1 << column) != 0);
-            }
-        }
-        mask_history[idx & 3] = mask;
+        // Masks move up four bits per row, so shifts line up every other row.
+        history = history << 4 | u32::from(mask);
+        let anchored = history & history >> 8 & history >> 16;
+        anchor_rows[anchored as usize % 16] += 1;
         facing.push(mask);
     }
+    let anchors = |column: usize| {
+        let rows = anchor_rows.iter().enumerate();
+        rows.filter(|(mask, _)| mask & 1 << column != 0)
+            .map(|(_, rows)| rows)
+            .sum()
+    };
 
     PatternAnalysis {
         detected_patterns,
-        anchors: (anchors[0], anchors[1], anchors[2], anchors[3]),
+        anchors: (anchors(0), anchors(1), anchors(2), anchors(3)),
         facing_steps: facing.finish(),
         custom_patterns: custom_pattern_summaries(compiled, custom_counts.iter().copied()),
     }
@@ -953,10 +956,6 @@ const FACE_WAIT: u8 = 0;
 const FACE_LEFT: u8 = 1;
 const FACE_RIGHT: u8 = 2;
 
-const DIR_NONE: u8 = 0;
-const DIR_LEFT: u8 = 1;
-const DIR_RIGHT: u8 = 2;
-
 const MASK_TO_ARROW: [u8; 16] = [
     ARROW_NONE, ARROW_L, ARROW_D, ARROW_NONE, ARROW_U, ARROW_NONE, ARROW_NONE, ARROW_NONE, ARROW_R,
     ARROW_NONE, ARROW_NONE, ARROW_NONE, ARROW_NONE, ARROW_NONE, ARROW_NONE, ARROW_NONE,
@@ -967,110 +966,122 @@ const OPPOSITE_FOOT: [u8; 3] = [FOOT_NONE, FOOT_RIGHT, FOOT_LEFT];
 const FOOT_CONFLICT: u8 = 1 << 2;
 const FOOT_MASK: u8 = 0b11;
 
+// Counts the arrows in runs that turn one way. A run ends at a turn the other way,
+// at a row that is not a single arrow, or where the feet cannot alternate.
 struct FacingCounter {
-    final_left: u32,
-    final_right: u32,
+    // Arrows of the finished runs by facing. Runs that never turned count none.
+    finished: [u32; 4],
     state: u8,
     count: usize,
-    prev_arrow: u8,
-    prev_foot: u8,
     mono_threshold: usize,
 }
 
 impl FacingCounter {
     const fn new(mono_threshold: usize) -> Self {
         Self {
-            final_left: 0,
-            final_right: 0,
-            state: FACE_WAIT,
+            finished: [0; 4],
+            state: 0,
             count: 0,
-            prev_arrow: ARROW_NONE,
-            prev_foot: FOOT_NONE,
             mono_threshold,
         }
     }
 
+    /// Adds a row by its four-lane note mask.
     #[inline(always)]
     fn push(&mut self, mask: u8) {
-        let curr_arrow = bitmask_arrow(mask);
-        if curr_arrow == ARROW_NONE {
-            if self.prev_arrow != ARROW_NONE {
-                finalize_facing(
-                    self.state,
-                    self.count,
-                    &mut self.final_left,
-                    &mut self.final_right,
-                    self.mono_threshold,
-                );
-                self.state = FACE_WAIT;
-                self.count = 0;
-                self.prev_arrow = ARROW_NONE;
-                self.prev_foot = FOOT_NONE;
-            }
-            return;
-        }
+        let step = &FACING_STEPS[usize::from(self.state) % FACING_ROWS][usize::from(mask) % 16];
+        self.finish_run(step.finishes);
+        self.count = if step.restarts { 0 } else { self.count } + usize::from(step.counts);
+        self.state = step.next;
+    }
 
-        if self.prev_arrow == ARROW_NONE {
-            self.state = FACE_WAIT;
-            self.count = 1;
-            self.prev_foot = FORCED_FOOT[curr_arrow as usize];
-            self.prev_arrow = curr_arrow;
-            return;
-        }
-
-        let direction = DIR_TABLE[self.prev_arrow as usize][curr_arrow as usize];
-        let (new_foot, should_finalize) = next_facing_foot(self.prev_foot, curr_arrow);
-        if should_finalize {
-            finalize_facing(
-                self.state,
-                self.count,
-                &mut self.final_left,
-                &mut self.final_right,
-                self.mono_threshold,
-            );
-            self.state = FACE_WAIT;
-            self.count = 0;
-        }
-        self.prev_foot = new_foot;
-        (self.state, self.count) = step_facing(
-            self.state,
-            self.count,
-            direction,
-            &mut self.final_left,
-            &mut self.final_right,
-            self.mono_threshold,
-        );
-        self.prev_arrow = curr_arrow;
+    #[allow(clippy::needless_bitwise_bool)] // Runs rarely finish; add without branching.
+    #[inline(always)]
+    fn finish_run(&mut self, facing: u8) {
+        let counts = (facing != FACE_WAIT) & (self.count >= self.mono_threshold);
+        self.finished[usize::from(facing) % 4] += if counts { self.count as u32 } else { 0 };
     }
 
     fn finish(mut self) -> (u32, u32) {
-        if self.prev_arrow != ARROW_NONE {
-            finalize_facing(
-                self.state,
-                self.count,
-                &mut self.final_left,
-                &mut self.final_right,
-                self.mono_threshold,
-            );
-        }
-        (self.final_left, self.final_right)
+        self.finish_run(self.state / FACING_STRIDE);
+        let [_, left, right, _] = self.finished;
+        (left, right)
     }
 }
 
-const fn build_dir_table() -> [[u8; 5]; 5] {
-    let mut t = [[DIR_NONE; 5]; 5];
-    t[ARROW_L as usize][ARROW_U as usize] = DIR_LEFT;
-    t[ARROW_D as usize][ARROW_R as usize] = DIR_LEFT;
-    t[ARROW_R as usize][ARROW_D as usize] = DIR_LEFT;
-    t[ARROW_U as usize][ARROW_L as usize] = DIR_LEFT;
-    t[ARROW_L as usize][ARROW_D as usize] = DIR_RIGHT;
-    t[ARROW_U as usize][ARROW_R as usize] = DIR_RIGHT;
-    t[ARROW_R as usize][ARROW_U as usize] = DIR_RIGHT;
-    t[ARROW_D as usize][ARROW_L as usize] = DIR_RIGHT;
+/// How a row changes the current run.
+#[derive(Clone, Copy)]
+struct FacingStep {
+    next: u8,
+    // Facing of the run to finish first, or `FACE_WAIT`.
+    finishes: u8,
+    restarts: bool,
+    counts: bool,
+}
+
+// States combine a facing, the foot on the previous arrow, and that arrow.
+const FACING_STRIDE: u8 = 3 * 5;
+const FACING_STATES: usize = 3 * FACING_STRIDE as usize;
+// Room for every state, rounded up so that a mask bounds the index.
+const FACING_ROWS: usize = FACING_STATES.next_power_of_two();
+
+static FACING_STEPS: [[FacingStep; 16]; FACING_ROWS] = {
+    let mut steps = [[facing_step(0, 0); 16]; FACING_ROWS];
+    let mut index = 0;
+    while index < 16 * FACING_STATES {
+        steps[index / 16][index % 16] = facing_step((index / 16) as u8, (index % 16) as u8);
+        index += 1;
+    }
+    steps
+};
+
+const fn facing_step(state: u8, mask: u8) -> FacingStep {
+    let (facing, foot, prev) = (state / FACING_STRIDE, state / 5 % 3, state % 5);
+    let arrow = MASK_TO_ARROW[mask as usize];
+    if arrow == ARROW_NONE || prev == ARROW_NONE {
+        // Between runs the facing is always `FACE_WAIT`.
+        return FacingStep {
+            next: FORCED_FOOT[arrow as usize] * 5 + arrow,
+            finishes: facing,
+            restarts: true,
+            counts: arrow != ARROW_NONE,
+        };
+    }
+    let turn = TURN_TABLE[prev as usize][arrow as usize];
+    let foot = FOOT_TABLE[foot as usize][arrow as usize];
+    let conflicts = foot & FOOT_CONFLICT != 0;
+    let turns_back = facing != FACE_WAIT && turn != FACE_WAIT && turn != facing;
+    let ends = conflicts || turns_back;
+    let next_facing = if turn != FACE_WAIT {
+        turn
+    } else if ends {
+        FACE_WAIT
+    } else {
+        facing
+    };
+    FacingStep {
+        next: next_facing * FACING_STRIDE + (foot & FOOT_MASK) * 5 + arrow,
+        finishes: if ends { facing } else { FACE_WAIT },
+        restarts: ends,
+        counts: true,
+    }
+}
+
+const fn build_turn_table() -> [[u8; 5]; 5] {
+    let mut t = [[FACE_WAIT; 5]; 5];
+    t[ARROW_L as usize][ARROW_U as usize] = FACE_LEFT;
+    t[ARROW_D as usize][ARROW_R as usize] = FACE_LEFT;
+    t[ARROW_R as usize][ARROW_D as usize] = FACE_LEFT;
+    t[ARROW_U as usize][ARROW_L as usize] = FACE_LEFT;
+    t[ARROW_L as usize][ARROW_D as usize] = FACE_RIGHT;
+    t[ARROW_U as usize][ARROW_R as usize] = FACE_RIGHT;
+    t[ARROW_R as usize][ARROW_U as usize] = FACE_RIGHT;
+    t[ARROW_D as usize][ARROW_L as usize] = FACE_RIGHT;
     t
 }
 
-const DIR_TABLE: [[u8; 5]; 5] = build_dir_table();
+// The facing that one arrow after another turns to, or `FACE_WAIT`.
+const TURN_TABLE: [[u8; 5]; 5] = build_turn_table();
 
 const fn build_foot_table() -> [[u8; 5]; 3] {
     let mut t = [[FOOT_NONE; 5]; 3];
@@ -1098,76 +1109,12 @@ const fn build_foot_table() -> [[u8; 5]; 3] {
 
 const FOOT_TABLE: [[u8; 5]; 3] = build_foot_table();
 
-#[inline(always)]
-const fn bitmask_arrow(mask: u8) -> u8 {
-    if mask < 16 {
-        MASK_TO_ARROW[mask as usize]
-    } else {
-        ARROW_NONE
-    }
-}
-
-#[inline(always)]
-const fn finalize_facing(
-    state: u8,
-    count: usize,
-    final_left: &mut u32,
-    final_right: &mut u32,
-    mono_threshold: usize,
-) {
-    if count < mono_threshold {
-        return;
-    }
-    if state == FACE_LEFT {
-        *final_left += count as u32;
-    } else if state == FACE_RIGHT {
-        *final_right += count as u32;
-    }
-}
-
-#[inline(always)]
-const fn step_facing(
-    state: u8,
-    count: usize,
-    direction: u8,
-    final_left: &mut u32,
-    final_right: &mut u32,
-    mono_threshold: usize,
-) -> (u8, usize) {
-    match state {
-        FACE_WAIT => match direction {
-            DIR_LEFT => (FACE_LEFT, count + 1),
-            DIR_RIGHT => (FACE_RIGHT, count + 1),
-            _ => (FACE_WAIT, count + 1),
-        },
-        FACE_LEFT => match direction {
-            DIR_RIGHT => {
-                finalize_facing(FACE_LEFT, count, final_left, final_right, mono_threshold);
-                (FACE_RIGHT, 1)
-            }
-            _ => (FACE_LEFT, count + 1),
-        },
-        _ => match direction {
-            DIR_LEFT => {
-                finalize_facing(FACE_RIGHT, count, final_left, final_right, mono_threshold);
-                (FACE_LEFT, 1)
-            }
-            _ => (FACE_RIGHT, count + 1),
-        },
-    }
-}
-
-#[inline(always)]
-const fn next_facing_foot(prev_foot: u8, curr_arrow: u8) -> (u8, bool) {
-    let packed = FOOT_TABLE[prev_foot as usize][curr_arrow as usize];
-    (packed & FOOT_MASK, (packed & FOOT_CONFLICT) != 0)
-}
-
 #[must_use]
 pub fn count_facing_steps(bitmasks: &[u8], mono_threshold: usize) -> (u32, u32) {
     let mut counter = FacingCounter::new(mono_threshold);
     for &mask in bitmasks {
-        counter.push(mask);
+        // Masks wider than four lanes are not a single arrow.
+        counter.push(if mask < 16 { mask } else { 0 });
     }
     counter.finish()
 }

@@ -330,14 +330,34 @@ fn tap_mask8(line: &[u8]) -> Option<u8> {
 
 // Plain tap rows are already in output form. They cannot contain comments,
 // measure boundaries or keysound indices. Leave all other rows to next_line.
-fn next_taps<'a, const L: usize>(data: &'a [u8], offset: &mut usize) -> Option<(&'a [u8; 5], u8)> {
+fn next_taps<const L: usize>(data: &[u8], offset: &mut usize) -> Option<u8> {
     let row = data.get(*offset..)?.first_chunk::<5>()?;
     if L != 4 || row[4] != b'\n' {
         return None;
     }
     let mask = tap_mask4(row)?;
     *offset += 5;
-    Some((row, mask))
+    Some(mask)
+}
+
+// Most rows hold just their cells and a line end. Without whitespace, delimiters,
+// comments, or keysound indices, those cells are the row. Leave the rest to
+// `next_line`.
+#[allow(clippy::needless_bitwise_bool)] // One branch per row, not one per cell.
+#[inline(always)]
+fn next_cells<'a, const L: usize>(data: &'a [u8], offset: &mut usize) -> Option<&'a [u8; L]> {
+    let (row, rest) = data.get(*offset..)?.split_first_chunk::<L>()?;
+    let line_end = match rest {
+        [b'\n', ..] => 1,
+        [b'\r', b'\n', ..] => 2,
+        _ => return None,
+    };
+    let is_cell = |ch: u8| (ch >= b'0') & (ch != b';') & (ch != b'[');
+    if !row.iter().fold(true, |plain, &ch| plain & is_cell(ch)) {
+        return None;
+    }
+    *offset += L + line_end;
+    Some(row)
 }
 
 #[inline(always)]
@@ -511,209 +531,257 @@ fn row_has_hold_head<const L: usize>(line: &[u8; L]) -> bool {
 // Stats Counting
 // ============================================================================
 
-#[inline(always)]
-fn count_line<const L: usize>(
-    line: &[u8; L],
-    stats: &mut ArrowStats,
-    holds_started: &mut u32,
-    ends_seen: &mut u32,
-    phantom_depths: &mut [u32; L],
-    has_phantom: &mut bool,
-    object_depths: &mut [u32; L],
-) -> RowCount {
-    if let Some(row_count) = count_tap_line(line, stats, phantom_depths, has_phantom, object_depths)
-    {
-        return row_count;
-    }
+/// Tap masks that are totalled together.
+const TAP_GROUP: usize = 16;
 
-    count_line_slow(
-        line,
-        stats,
-        holds_started,
-        ends_seen,
-        phantom_depths,
-        has_phantom,
-        object_depths,
-        &mut |_, _| {},
-    )
+/// Counts minimized rows, tracking the holds they start and end.
+struct RowCounter<const L: usize> {
+    stats: ArrowStats,
+    // Plain tap rows outside holds by note mask. The mask alone determines what
+    // they add to the statistics, so they are added once at the end.
+    tap_rows: [u32; 256],
+    holds_started: u32,
+    ends_seen: u32,
+    // Open heads by column, and those no object has interrupted. The latter are
+    // never more.
+    phantom_depths: [u32; L],
+    object_depths: [u32; L],
+    has_phantom: bool,
+    // Whether an arrow is held or a head is open.
+    in_hold: bool,
+    // Whether a row would count differently if judged. See `is_judged`.
+    has_unjudged: bool,
 }
 
-#[inline(always)]
-fn count_line_notes<const L: usize>(
-    line: &[u8; L],
-    stats: &mut ArrowStats,
-    holds_started: &mut u32,
-    ends_seen: &mut u32,
-    phantom_depths: &mut [u32; L],
-    has_phantom: &mut bool,
-    object_depths: &mut [u32; L],
-    chart_notes: &mut ChartNotesScratch,
-) -> RowCount {
-    if let Some(mask) = tap_line_mask(line) {
-        let row_count = count_tap_mask(mask, stats, phantom_depths, has_phantom, object_depths);
-        let mut note_mask = mask;
-        while note_mask != 0 {
-            let column = note_mask.trailing_zeros() as usize;
-            chart_notes.push_cell(column, ChartNoteCell::Tap);
-            note_mask &= note_mask - 1;
-        }
-        chart_notes.finish_row();
-        return row_count;
-    }
-
-    let row_count = count_line_slow(
-        line,
-        stats,
-        holds_started,
-        ends_seen,
-        phantom_depths,
-        has_phantom,
-        object_depths,
-        &mut |column, cell| chart_notes.push_cell(column, cell),
-    );
-    chart_notes.finish_row();
-    row_count
-}
-
-#[inline(always)]
-// The slow fallback is a byte-classification state machine.
-#[allow(clippy::too_many_lines)]
-fn count_line_slow<const L: usize>(
-    line: &[u8; L],
-    stats: &mut ArrowStats,
-    holds_started: &mut u32,
-    ends_seen: &mut u32,
-    phantom_depths: &mut [u32; L],
-    has_phantom: &mut bool,
-    object_depths: &mut [u32; L],
-    visit: &mut impl FnMut(usize, ChartNoteCell),
-) -> RowCount {
-    let (mut notes, mut new_holds, mut ends) = (0u32, 0i32, 0i32);
-    let mut object = false;
-
-    for (i, &ch) in line.iter().enumerate() {
-        match ch {
-            b'1' => {
-                visit(i, ChartNoteCell::Tap);
-                object = true;
-                object_depths[i] = 0;
-                *has_phantom |= phantom_depths[i] != 0;
-                notes += 1;
-                stats.total_arrows += 1;
-                bump_dir(stats, i);
-            }
-            b'2' => {
-                visit(i, ChartNoteCell::Hold);
-                object_depths[i] = object_depths[i].saturating_add(1);
-                phantom_depths[i] = phantom_depths[i].saturating_add(1);
-                notes += 1;
-                new_holds += 1;
-                stats.total_arrows += 1;
-                stats.holds += 1;
-                bump_dir(stats, i);
-            }
-            b'4' => {
-                visit(i, ChartNoteCell::Roll);
-                object_depths[i] = object_depths[i].saturating_add(1);
-                phantom_depths[i] = phantom_depths[i].saturating_add(1);
-                notes += 1;
-                new_holds += 1;
-                stats.total_arrows += 1;
-                stats.rolls += 1;
-                bump_dir(stats, i);
-            }
-            b'3' => {
-                visit(i, ChartNoteCell::Tail);
-                if object_depths[i] > 0 {
-                    object_depths[i] -= 1;
-                    object = true;
-                }
-                phantom_depths[i] = phantom_depths[i].saturating_sub(1);
-                ends += 1;
-            }
-            b'M' => {
-                visit(i, ChartNoteCell::Mine);
-                object = true;
-                object_depths[i] = 0;
-                *has_phantom |= phantom_depths[i] != 0;
-                stats.mines += 1;
-            }
-            b'L' => {
-                visit(i, ChartNoteCell::Lift);
-                object = true;
-                object_depths[i] = 0;
-                *has_phantom |= phantom_depths[i] != 0;
-                stats.lifts += 1;
-            }
-            b'F' => {
-                visit(i, ChartNoteCell::Fake);
-                object = true;
-                object_depths[i] = 0;
-                *has_phantom |= phantom_depths[i] != 0;
-                stats.fakes += 1;
-            }
-            b'K' => {
-                object = true;
-                object_depths[i] = 0;
-            }
-            b'm' => {
-                visit(i, ChartNoteCell::Mine);
-                stats.mines += 1;
-            }
-            b'l' => {
-                visit(i, ChartNoteCell::Lift);
-                stats.lifts += 1;
-            }
-            b'f' => {
-                visit(i, ChartNoteCell::Fake);
-                stats.fakes += 1;
-            }
-            _ => {}
+impl<const L: usize> RowCounter<L> {
+    fn new() -> Self {
+        Self {
+            stats: ArrowStats::default(),
+            tap_rows: [0; 256],
+            holds_started: 0,
+            ends_seen: 0,
+            phantom_depths: [0; L],
+            object_depths: [0; L],
+            has_phantom: false,
+            in_hold: false,
+            has_unjudged: false,
         }
     }
 
-    *holds_started += new_holds as u32;
-    *ends_seen += ends as u32;
-    let active = stats.holding;
-
-    if notes == 0 {
-        stats.holding = (stats.holding - ends).max(0);
-        return RowCount {
-            density: false,
-            object,
+    /// Counts a row, and with `NOTES` also emits its note events.
+    #[inline(always)]
+    fn count<const NOTES: bool>(
+        &mut self,
+        line: &[u8; L],
+        chart_notes: &mut ChartNotesScratch,
+    ) -> RowCount {
+        let Some(mask) = tap_line_mask(line) else {
+            return if NOTES {
+                let count =
+                    self.count_cells(line, |column, cell| chart_notes.push_cell(column, cell));
+                chart_notes.finish_row();
+                count
+            } else {
+                self.count_cells(line, |_, _| {})
+            };
         };
+        if self.in_hold {
+            self.count_held_taps(mask);
+        } else {
+            self.tap_rows[usize::from(mask)] += 1;
+        }
+        if NOTES {
+            let mut note_mask = mask;
+            while note_mask != 0 {
+                let column = note_mask.trailing_zeros() as usize;
+                chart_notes.push_cell(column, ChartNoteCell::Tap);
+                note_mask &= note_mask - 1;
+            }
+            chart_notes.finish_row();
+        }
+        RowCount {
+            density: mask != 0,
+            object: mask != 0,
+        }
     }
 
-    stats.total_steps += 1;
-    if notes >= 2 {
-        stats.jumps += 1;
+    fn count_held_taps(&mut self, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        let mut active_mask = mask;
+        while active_mask != 0 {
+            let c = active_mask.trailing_zeros() as usize;
+            self.object_depths[c] = 0;
+            self.has_phantom |= self.phantom_depths[c] != 0;
+            active_mask &= active_mask - 1;
+        }
+        let holding = self.stats.holding;
+        add_tap_counts(&mut self.stats, mask, 1, holding);
     }
-    if notes as i32 + active >= 3 {
-        stats.hands += 1;
-    }
-    stats.holding = (stats.holding + new_holds - ends).max(0);
-    RowCount {
-        density: true,
-        object,
-    }
-}
 
-#[inline(always)]
-fn count_tap_line<const L: usize>(
-    line: &[u8; L],
-    stats: &mut ArrowStats,
-    phantom_depths: &[u32; L],
-    has_phantom: &mut bool,
-    object_depths: &mut [u32; L],
-) -> Option<RowCount> {
-    let mask = tap_line_mask(line)?;
-    Some(count_tap_mask(
-        mask,
-        stats,
-        phantom_depths,
-        has_phantom,
-        object_depths,
-    ))
+    // The fallback for all other rows is a byte-classification state machine.
+    #[allow(clippy::too_many_lines)]
+    #[inline(always)]
+    fn count_cells(
+        &mut self,
+        line: &[u8; L],
+        mut visit: impl FnMut(usize, ChartNoteCell),
+    ) -> RowCount {
+        let Self {
+            stats,
+            phantom_depths,
+            object_depths,
+            has_phantom,
+            ..
+        } = self;
+        let (mut notes, mut new_holds, mut ends) = (0u32, 0i32, 0i32);
+        let (mut object, mut hazard) = (false, false);
+
+        for (i, &ch) in line.iter().enumerate() {
+            match ch {
+                b'1' => {
+                    visit(i, ChartNoteCell::Tap);
+                    object = true;
+                    object_depths[i] = 0;
+                    *has_phantom |= phantom_depths[i] != 0;
+                    notes += 1;
+                    stats.total_arrows += 1;
+                    bump_dir(stats, i);
+                }
+                b'2' => {
+                    visit(i, ChartNoteCell::Hold);
+                    object_depths[i] = object_depths[i].saturating_add(1);
+                    phantom_depths[i] = phantom_depths[i].saturating_add(1);
+                    self.has_unjudged |= phantom_depths[i] as usize > HOLD_STACK_CAP;
+                    notes += 1;
+                    new_holds += 1;
+                    stats.total_arrows += 1;
+                    stats.holds += 1;
+                    bump_dir(stats, i);
+                }
+                b'4' => {
+                    visit(i, ChartNoteCell::Roll);
+                    object_depths[i] = object_depths[i].saturating_add(1);
+                    phantom_depths[i] = phantom_depths[i].saturating_add(1);
+                    self.has_unjudged |= phantom_depths[i] as usize > HOLD_STACK_CAP;
+                    notes += 1;
+                    new_holds += 1;
+                    stats.total_arrows += 1;
+                    stats.rolls += 1;
+                    bump_dir(stats, i);
+                }
+                b'3' => {
+                    visit(i, ChartNoteCell::Tail);
+                    if object_depths[i] > 0 {
+                        object_depths[i] -= 1;
+                        object = true;
+                    }
+                    phantom_depths[i] = phantom_depths[i].saturating_sub(1);
+                    ends += 1;
+                }
+                b'M' => {
+                    hazard = true;
+                    visit(i, ChartNoteCell::Mine);
+                    object = true;
+                    object_depths[i] = 0;
+                    *has_phantom |= phantom_depths[i] != 0;
+                    stats.mines += 1;
+                }
+                b'L' => {
+                    visit(i, ChartNoteCell::Lift);
+                    object = true;
+                    object_depths[i] = 0;
+                    *has_phantom |= phantom_depths[i] != 0;
+                    stats.lifts += 1;
+                }
+                b'F' => {
+                    hazard = true;
+                    visit(i, ChartNoteCell::Fake);
+                    object = true;
+                    object_depths[i] = 0;
+                    *has_phantom |= phantom_depths[i] != 0;
+                    stats.fakes += 1;
+                }
+                b'K' => {
+                    object = true;
+                    object_depths[i] = 0;
+                }
+                b'm' => {
+                    hazard = true;
+                    visit(i, ChartNoteCell::Mine);
+                    stats.mines += 1;
+                }
+                b'l' => {
+                    visit(i, ChartNoteCell::Lift);
+                    stats.lifts += 1;
+                }
+                b'f' => {
+                    hazard = true;
+                    visit(i, ChartNoteCell::Fake);
+                    stats.fakes += 1;
+                }
+                _ => {}
+            }
+        }
+
+        self.holds_started += new_holds as u32;
+        self.ends_seen += ends as u32;
+        let active = stats.holding;
+        stats.holding = (active + new_holds - ends).max(0);
+        self.in_hold = stats.holding != 0 || phantom_depths.iter().any(|&depth| depth != 0);
+        self.has_unjudged |= notes == 0 && hazard && active >= 3;
+
+        if notes != 0 {
+            stats.total_steps += 1;
+            stats.jumps += u32::from(notes >= 2);
+            stats.hands += u32::from(notes as i32 + active >= 3);
+        }
+        RowCount {
+            density: notes != 0,
+            object,
+        }
+    }
+
+    /// Adds the tallied taps once every row is counted.
+    fn finish(&mut self) {
+        for (group, tallies) in self.tap_rows.as_chunks::<TAP_GROUP>().0.iter().enumerate() {
+            // Few masks occur, and with four lanes only those of the first group.
+            if tallies.iter().fold(0, |any, rows| any | rows) == 0 {
+                continue;
+            }
+            for (member, &rows) in tallies.iter().enumerate() {
+                let mask = (group * TAP_GROUP + member) as u8;
+                if mask != 0 && rows != 0 {
+                    add_tap_counts(&mut self.stats, mask, rows, 0);
+                }
+            }
+        }
+        self.has_phantom |= self.phantom_depths.iter().any(|&depth| depth != 0);
+    }
+
+    /// Whether every head has a tail, with no object in between.
+    const fn has_paired_holds(&self) -> bool {
+        self.holds_started == self.ends_seen && !self.has_phantom
+    }
+
+    /// Whether `judgable_stats` would count the same. It differs in counting lifts
+    /// as notes and mines or fakes as part of a hand, and in what it makes of
+    /// unpaired or deeply nested holds.
+    const fn is_judged(&self) -> bool {
+        self.has_paired_holds() && !self.has_unjudged && self.stats.lifts == 0
+    }
+
+    /// The statistics, recounted from `rows` if they include phantom holds.
+    fn into_stats(self, rows: impl FnOnce() -> ArrowStats) -> ArrowStats {
+        if self.holds_started == 0 || self.has_paired_holds() {
+            return self.stats;
+        }
+        ArrowStats {
+            total_steps: self.stats.total_steps,
+            ..rows()
+        }
+    }
 }
 
 #[inline(always)]
@@ -740,53 +808,23 @@ const TAP_MASK_COUNTS: [u16; 256] = {
     table
 };
 
+// Counts `rows` equal rows of taps, at least one each, against `active` held
+// arrows.
 #[inline(always)]
-fn count_tap_mask<const L: usize>(
-    mask: u8,
-    stats: &mut ArrowStats,
-    phantom_depths: &[u32; L],
-    has_phantom: &mut bool,
-    object_depths: &mut [u32; L],
-) -> RowCount {
-    if mask == 0 {
-        return RowCount {
-            density: false,
-            object: false,
-        };
-    }
-
-    let mut active_mask = mask;
-    while active_mask != 0 {
-        let c = active_mask.trailing_zeros() as usize;
-        object_depths[c] = 0;
-        *has_phantom |= phantom_depths[c] != 0;
-        active_mask &= active_mask - 1;
-    }
-
-    let holding = stats.holding;
-    add_tap_counts(stats, mask, holding);
-    RowCount {
-        density: true,
-        object: true,
-    }
-}
-
-// Counts a nonempty tap-only row against `active` held arrows.
-#[inline(always)]
-fn add_tap_counts(stats: &mut ArrowStats, mask: u8, active: i32) {
+fn add_tap_counts(stats: &mut ArrowStats, mask: u8, rows: u32, active: i32) {
     let counts = u32::from(TAP_MASK_COUNTS[mask as usize]);
     let notes = counts & 0x0f;
-    stats.total_arrows += notes;
-    stats.left += (counts >> 4) & 0x03;
-    stats.down += (counts >> 6) & 0x03;
-    stats.up += (counts >> 8) & 0x03;
-    stats.right += (counts >> 10) & 0x03;
-    stats.total_steps += 1;
+    stats.total_arrows += rows * notes;
+    stats.left += rows * ((counts >> 4) & 0x03);
+    stats.down += rows * ((counts >> 6) & 0x03);
+    stats.up += rows * ((counts >> 8) & 0x03);
+    stats.right += rows * ((counts >> 10) & 0x03);
+    stats.total_steps += rows;
     if notes >= 2 {
-        stats.jumps += 1;
+        stats.jumps += rows;
     }
     if notes as i32 + active >= 3 {
-        stats.hands += 1;
+        stats.hands += rows;
     }
 }
 
@@ -920,162 +958,120 @@ pub(crate) fn calc_last_beat(midx: Option<usize>, row: usize, rows: usize) -> f6
 // Chart Processing - Unified Implementation
 // ============================================================================
 
-fn finalize_measure<const L: usize, const KEEP: bool, R, N, C>(
-    m: &mut Vec<[u8; L]>,
-    start: usize,
-    idx: usize,
-    output: &mut Vec<u8>,
-    densities: &mut Vec<usize>,
-    on_rows: &mut R,
-    on_line: &mut N,
-    on_count: &mut C,
-) -> usize
-where
-    R: FnMut(usize, usize),
-    N: FnMut(&[u8; L], usize, usize, usize, bool),
-    C: FnMut(&[u8; L]) -> RowCount,
-{
-    if start == m.len() {
-        densities.push(0);
-        return 0;
-    }
-    let rows = reduce_rows(&mut m[start..]);
-    m.truncate(start + rows);
-    on_rows(idx, rows);
-    let mut density = 0;
-    for (i, line) in m[start..].iter().enumerate() {
-        let row_count = on_count(line);
-        on_line(line, idx, i, rows, row_count.object);
-        if row_count.density {
-            density += 1;
-        }
-        output.extend_from_slice(line);
-        output.push(b'\n');
-    }
-    if !KEEP {
-        m.clear();
-    }
-    densities.push(density);
-    rows
+/// What minimization produces besides rows and statistics.
+struct Minimized {
+    text: Vec<u8>,
+    densities: Vec<usize>,
+    beats: Vec<f32>,
+    // Measure, row, and row count of the measure for the last row with an object.
+    last: (Option<usize>, usize, usize),
 }
 
-// Parser state machine: KEEP retains minimized measures in the typed-row output
-// itself, so typed analysis needs no separate measure allocation or row copy.
-fn minimize_chart_core<const L: usize, const KEEP: bool, const NOTES: bool, R, N, C>(
-    data: &[u8],
-    measure: &mut Vec<[u8; L]>,
-    on_rows: &mut R,
-    on_line: &mut N,
-    on_count: &mut C,
-    keysounds: &mut KeysoundPositions,
-) -> (Vec<u8>, Vec<usize>)
-where
-    R: FnMut(usize, usize),
-    N: FnMut(&[u8; L], usize, usize, usize, bool),
-    C: FnMut(&[u8; L]) -> RowCount,
-{
-    let mut output = Vec::with_capacity(data.len());
-    measure.clear();
-    if !KEEP {
-        measure.reserve(64);
+impl Minimized {
+    fn finish(self, stats: ArrowStats) -> MinimizedText {
+        let last_beat = calc_last_beat(self.last.0, self.last.1, self.last.2);
+        (self.text, stats, self.densities, self.beats, last_beat)
     }
-    let mut densities = Vec::with_capacity(data.len() / ((L + 1) * 4) + 1);
-    let (mut midx, mut done) = (0usize, false);
+}
+
+// Reduces and counts the measure at the end of `rows`. Returns its row count.
+fn finalize_measure<const L: usize, const NOTES: bool>(
+    rows: &mut Vec<[u8; L]>,
+    start: usize,
+    out: &mut Minimized,
+    counter: &mut RowCounter<L>,
+    chart_notes: &mut ChartNotesScratch,
+) -> usize {
+    if start == rows.len() {
+        out.densities.push(0);
+        return 0;
+    }
+    let kept = reduce_rows(&mut rows[start..]);
+    rows.truncate(start + kept);
+    let rows = &rows[start..];
+    let measure = out.densities.len();
+    append_row_beats(&mut out.beats, measure, kept);
+
+    let (mut density, mut last_object) = (0, None);
+    for (index, row) in rows.iter().enumerate() {
+        let count = counter.count::<NOTES>(row, chart_notes);
+        density += usize::from(count.density);
+        if count.object {
+            last_object = Some(index);
+        }
+    }
+    if let Some(row) = last_object {
+        out.last = (Some(measure), row, kept);
+    }
+    out.densities.push(density);
+
+    let text = out.text.len();
+    out.text.resize(text + kept * (L + 1), b'\n');
+    for (text, row) in out.text[text..].chunks_exact_mut(L + 1).zip(rows) {
+        text[..L].copy_from_slice(row);
+    }
+    kept
+}
+
+// Parser state machine: minimized measures stay in the typed-row output itself,
+// so typed analysis needs no separate measure allocation or row copy.
+fn minimize_text<const L: usize, const NOTES: bool>(
+    data: &[u8],
+    rows: &mut Vec<[u8; L]>,
+    counter: &mut RowCounter<L>,
+    chart_notes: &mut ChartNotesScratch,
+) -> Minimized {
+    let capacity = data.len() / (L + 1);
+    rows.reserve(capacity);
+    let mut out = Minimized {
+        text: Vec::with_capacity(data.len()),
+        densities: Vec::with_capacity(data.len() / ((L + 1) * 4) + 1),
+        beats: Vec::with_capacity(capacity),
+        last: (None, 0, 0),
+    };
     let mut start = 0;
+    let mut finish_measure =
+        |rows: &mut Vec<[u8; L]>, start, out: &mut Minimized, notes: &mut ChartNotesScratch| {
+            let source_rows = rows.len() - start;
+            let kept_rows = finalize_measure::<L, NOTES>(rows, start, out, counter, notes);
+            if NOTES {
+                notes.keysounds.finish_measure(source_rows, kept_rows);
+            }
+        };
 
     let mut line_off = 0usize;
-    while let Some(raw) = next_line(data, &mut line_off) {
+    loop {
+        if let Some(row) = next_cells(data, &mut line_off) {
+            rows.push(*row);
+            continue;
+        }
+        let Some(raw) = next_line(data, &mut line_off) else {
+            break;
+        };
         let line = skip_ws(raw);
         if line.is_empty() || line[0] == b'/' {
             continue;
         }
 
         match line[0] {
-            b',' | b';' => {
-                let source_rows = measure.len() - start;
-                let kept_rows = finalize_measure::<L, KEEP, _, _, _>(
-                    measure,
-                    start,
-                    midx,
-                    &mut output,
-                    &mut densities,
-                    on_rows,
-                    on_line,
-                    on_count,
-                );
-                if NOTES {
-                    keysounds.finish_measure(source_rows, kept_rows);
-                }
-                if line[0] == b';' {
-                    done = true;
-                    break;
-                }
-                output.extend_from_slice(b",\n");
-                start = measure.len();
-                midx += 1;
+            b',' => {
+                finish_measure(rows, start, &mut out, chart_notes);
+                out.text.extend_from_slice(b",\n");
+                start = rows.len();
             }
-            _ => {
-                let row = if NOTES {
-                    keysounds.parse_row(line, measure.len() - start)
-                } else {
-                    parse_note_row(line)
-                };
-                measure.push(row);
+            b';' => {
+                finish_measure(rows, start, &mut out, chart_notes);
+                return out;
             }
+            _ if NOTES => {
+                let row = rows.len() - start;
+                rows.push(chart_notes.keysounds.parse_row(line, row));
+            }
+            _ => rows.push(parse_note_row(line)),
         }
     }
-
-    if !done {
-        let source_rows = measure.len() - start;
-        let kept_rows = finalize_measure::<L, KEEP, _, _, _>(
-            measure,
-            start,
-            midx,
-            &mut output,
-            &mut densities,
-            on_rows,
-            on_line,
-            on_count,
-        );
-        if NOTES {
-            keysounds.finish_measure(source_rows, kept_rows);
-        }
-    }
-
-    (output, densities)
-}
-
-fn process_chart<const L: usize, R, N>(
-    data: &[u8],
-    on_rows: &mut R,
-    on_line: &mut N,
-) -> (Vec<u8>, ArrowStats, Vec<usize>)
-where
-    R: FnMut(usize, usize),
-    N: FnMut(&[u8; L], usize, usize, usize, bool),
-{
-    let mut measure = Vec::with_capacity(64);
-    process_chart_in(data, &mut measure, on_rows, on_line)
-}
-
-fn process_chart_in<const L: usize, R, N>(
-    data: &[u8],
-    measure: &mut Vec<[u8; L]>,
-    on_rows: &mut R,
-    on_line: &mut N,
-) -> (Vec<u8>, ArrowStats, Vec<usize>)
-where
-    R: FnMut(usize, usize),
-    N: FnMut(&[u8; L], usize, usize, usize, bool),
-{
-    let mut chart_notes = ChartNotesScratch::default();
-    process_chart_in_impl::<L, false, false, _, _>(
-        ChartRows::Text(data),
-        measure,
-        on_rows,
-        on_line,
-        &mut chart_notes,
-    )
+    finish_measure(rows, start, &mut out, chart_notes);
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -1084,117 +1080,32 @@ enum ChartRows<'a> {
     Routine(&'a RoutineChart),
 }
 
-fn minimize_routine_core<const L: usize, const KEEP: bool, R, N, C>(
+fn minimize_routine_core<const L: usize, const NOTES: bool>(
     chart: &RoutineChart,
     rows: &mut Vec<[u8; L]>,
-    on_rows: &mut R,
-    on_line: &mut N,
-    on_count: &mut C,
-) -> (Vec<u8>, Vec<usize>)
-where
-    R: FnMut(usize, usize),
-    N: FnMut(&[u8; L], usize, usize, usize, bool),
-    C: FnMut(&[u8; L]) -> RowCount,
-{
-    let mut output = Vec::new();
-    let mut densities = Vec::with_capacity(chart.measure_count().max(1));
-    rows.clear();
+    counter: &mut RowCounter<L>,
+    chart_notes: &mut ChartNotesScratch,
+) -> Minimized {
+    let capacity = chart.measure_count() * 3;
+    rows.reserve(capacity);
+    let mut out = Minimized {
+        text: Vec::new(),
+        densities: Vec::with_capacity(chart.measure_count().max(1)),
+        beats: Vec::with_capacity(capacity),
+        last: (None, 0, 0),
+    };
     for measure in 0..chart.measure_count() {
         if measure != 0 {
-            output.extend_from_slice(b",\n");
+            out.text.extend_from_slice(b",\n");
         }
         let start = rows.len();
         chart.append_measure(measure, None, rows);
-        finalize_measure::<L, KEEP, _, _, _>(
-            rows,
-            start,
-            measure,
-            &mut output,
-            &mut densities,
-            on_rows,
-            on_line,
-            on_count,
-        );
+        finalize_measure::<L, NOTES>(rows, start, &mut out, counter, chart_notes);
     }
-    if densities.is_empty() {
-        densities.push(0);
+    if out.densities.is_empty() {
+        out.densities.push(0);
     }
-    (output, densities)
-}
-
-fn process_chart_in_impl<const L: usize, const NOTES: bool, const KEEP: bool, R, N>(
-    input: ChartRows<'_>,
-    measure: &mut Vec<[u8; L]>,
-    on_rows: &mut R,
-    on_line: &mut N,
-    chart_notes: &mut ChartNotesScratch,
-) -> (Vec<u8>, ArrowStats, Vec<usize>)
-where
-    R: FnMut(usize, usize),
-    N: FnMut(&[u8; L], usize, usize, usize, bool),
-{
-    let mut stats = ArrowStats::default();
-    let (mut holds, mut ends) = (0u32, 0u32);
-    let mut phantom_depths = [0u32; L];
-    let mut object_depths = [0u32; L];
-    let mut has_phantom = false;
-    let mut keysounds = std::mem::take(&mut chart_notes.keysounds);
-    let mut count = |line: &[u8; L]| {
-        if NOTES {
-            count_line_notes(
-                line,
-                &mut stats,
-                &mut holds,
-                &mut ends,
-                &mut phantom_depths,
-                &mut has_phantom,
-                &mut object_depths,
-                chart_notes,
-            )
-        } else {
-            count_line(
-                line,
-                &mut stats,
-                &mut holds,
-                &mut ends,
-                &mut phantom_depths,
-                &mut has_phantom,
-                &mut object_depths,
-            )
-        }
-    };
-    let (output, densities) = match input {
-        ChartRows::Text(data) => minimize_chart_core::<L, KEEP, NOTES, _, _, _>(
-            data,
-            measure,
-            on_rows,
-            on_line,
-            &mut count,
-            &mut keysounds,
-        ),
-        ChartRows::Routine(chart) => {
-            minimize_routine_core::<L, KEEP, _, _, _>(chart, measure, on_rows, on_line, &mut count)
-        }
-    };
-    has_phantom |= phantom_depths.iter().any(|&d| d != 0);
-
-    // Fix phantom holds
-    if holds > 0 && (holds != ends || has_phantom) {
-        let step_count = stats.total_steps;
-        stats = if KEEP {
-            recalc_phantom_stats(measure)
-        } else {
-            recalc_phantom_stats(&parse_minimized_rows::<L>(&output))
-        };
-        stats.total_steps = step_count;
-    }
-
-    if NOTES {
-        chart_notes.keysounds = keysounds;
-        chart_notes.finish();
-    }
-
-    (output, stats, densities)
+    out
 }
 
 #[must_use]
@@ -1202,26 +1113,13 @@ pub fn minimize_chart_and_count_with_lanes(
     data: &[u8],
     lanes: usize,
 ) -> (Vec<u8>, ArrowStats, Vec<usize>) {
-    let (chart, stats, densities, _, _) = match lanes {
-        5 => minimize_rows_direct::<5, false>(data),
-        8 => minimize_rows_direct::<8, false>(data),
-        10 => minimize_rows_direct::<10, false>(data),
-        _ => minimize_rows_direct::<4, false>(data),
-    };
+    let ((chart, stats, densities, _, _), _) = minimize_direct::<false>(data, lanes, None);
     (chart, stats, densities)
 }
 
 #[must_use]
-pub fn minimize_chart_count_rows(
-    data: &[u8],
-    lanes: usize,
-) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
-    match lanes {
-        5 => minimize_rows_direct::<5, true>(data),
-        8 => minimize_rows_direct::<8, true>(data),
-        10 => minimize_rows_direct::<10, true>(data),
-        _ => minimize_rows_direct::<4, true>(data),
-    }
+pub fn minimize_chart_count_rows(data: &[u8], lanes: usize) -> MinimizedText {
+    minimize_chart_judged(data, lanes, None).0
 }
 
 /// Minimizes chart data and emits resolved note events without materializing rows.
@@ -1229,13 +1127,54 @@ pub fn minimize_chart_count_rows_notes(
     data: &[u8],
     lanes: usize,
     chart_notes: &mut ChartNotesScratch,
-) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
-    match lanes {
-        5 => minimize_rows_direct_notes::<5, true>(data, chart_notes),
-        8 => minimize_rows_direct_notes::<8, true>(data, chart_notes),
-        10 => minimize_rows_direct_notes::<10, true>(data, chart_notes),
-        _ => minimize_rows_direct_notes::<4, true>(data, chart_notes),
+) -> MinimizedText {
+    minimize_chart_judged(data, lanes, Some(chart_notes)).0
+}
+
+/// Minimizes chart data without materializing rows, and emits resolved note events
+/// if asked to. Also returns whether the statistics are the timing-aware ones on a
+/// chart where every row is judged.
+#[doc(hidden)]
+#[must_use]
+pub fn minimize_chart_judged(
+    data: &[u8],
+    lanes: usize,
+    chart_notes: Option<&mut ChartNotesScratch>,
+) -> (MinimizedText, bool) {
+    minimize_direct::<true>(data, lanes, chart_notes)
+}
+
+fn minimize_direct<const BEATS: bool>(
+    data: &[u8],
+    lanes: usize,
+    chart_notes: Option<&mut ChartNotesScratch>,
+) -> (MinimizedText, bool) {
+    macro_rules! minimize {
+        ($lanes:literal) => {
+            if let Some(notes) = chart_notes {
+                notes.begin($lanes, data.len() / ($lanes + 1));
+                minimize_rows_direct::<$lanes, BEATS, true>(data, notes)
+            } else {
+                let mut notes = ChartNotesScratch::default();
+                minimize_rows_direct::<$lanes, BEATS, false>(data, &mut notes)
+            }
+        };
     }
+    match lanes {
+        5 => minimize!(5),
+        8 => minimize!(8),
+        10 => minimize!(10),
+        _ => minimize!(4),
+    }
+}
+
+// Appends a row and its newline in one write.
+#[inline(always)]
+fn push_row_text<const L: usize>(output: &mut Vec<u8>, row: &[u8; L]) {
+    const MAX_LANES: usize = 10;
+    let mut text = [b'\n'; MAX_LANES + 1];
+    text[..L].copy_from_slice(row);
+    output.extend_from_slice(&text[..=L]);
 }
 
 fn reduce_output_measure<const L: usize>(output: &mut Vec<u8>, start: usize, rows: usize) -> usize {
@@ -1278,171 +1217,106 @@ fn compact_output_rows<const L: usize>(
     len
 }
 
+// Reduces and counts the measure from `start` on, already written as text.
+fn finish_text_measure<const L: usize, const BEATS: bool, const NOTES: bool>(
+    out: &mut Minimized,
+    start: usize,
+    source_rows: usize,
+    counter: &mut RowCounter<L>,
+    chart_notes: &mut ChartNotesScratch,
+) {
+    if source_rows == 0 {
+        out.densities.push(0);
+        return;
+    }
+    let measure = out.densities.len();
+    let rows = reduce_output_measure::<L>(&mut out.text, start, source_rows);
+    if NOTES {
+        chart_notes.keysounds.finish_measure(source_rows, rows);
+    }
+    if BEATS {
+        append_row_beats(&mut out.beats, measure, rows);
+    }
+    let (mut density, mut last_object) = (0, None);
+    // The parser appends exactly L note bytes followed by one newline.
+    for (index, text) in out.text[start..].chunks_exact(L + 1).enumerate() {
+        let Some(row) = text.first_chunk::<L>() else {
+            continue;
+        };
+        let count = counter.count::<NOTES>(row, chart_notes);
+        density += usize::from(count.density);
+        if count.object {
+            last_object = Some(index);
+        }
+    }
+    if let Some(row) = last_object {
+        out.last = (Some(measure), row, rows);
+    }
+    out.densities.push(density);
+}
+
 // Parser state machine: rows are written directly into their retained output
 // buffer, then compacted in place when each measure ends.
-fn minimize_rows_direct<const L: usize, const BEATS: bool>(
-    data: &[u8],
-) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
-    let mut chart_notes = ChartNotesScratch::default();
-    minimize_rows_direct_impl::<L, BEATS, false>(data, &mut chart_notes)
-}
-
-fn minimize_rows_direct_notes<const L: usize, const BEATS: bool>(
+fn minimize_rows_direct<const L: usize, const BEATS: bool, const NOTES: bool>(
     data: &[u8],
     chart_notes: &mut ChartNotesScratch,
-) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
-    chart_notes.begin(L, data.len() / (L + 1));
-    minimize_rows_direct_impl::<L, BEATS, true>(data, chart_notes)
-}
-
-// The row minimizer is a state machine that shares one pass and output buffer.
-#[allow(clippy::too_many_lines)]
-fn minimize_rows_direct_impl<const L: usize, const BEATS: bool, const NOTES: bool>(
-    data: &[u8],
-    chart_notes: &mut ChartNotesScratch,
-) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
-    let mut output = Vec::with_capacity(data.len());
-    let mut densities = Vec::with_capacity(data.len() / ((L + 1) * 4) + 1);
-    let mut beats = if BEATS {
-        Vec::with_capacity(data.len() / (L + 1))
-    } else {
-        Vec::new()
+) -> (MinimizedText, bool) {
+    let mut out = Minimized {
+        text: Vec::with_capacity(data.len()),
+        densities: Vec::with_capacity(data.len() / ((L + 1) * 4) + 1),
+        beats: Vec::with_capacity(if BEATS { data.len() / (L + 1) } else { 0 }),
+        last: (None, 0, 0),
     };
-    let mut stats = ArrowStats::default();
-    let (mut holds, mut ends) = (0u32, 0u32);
-    let mut phantom_depths = [0u32; L];
-    let mut object_depths = [0u32; L];
-    let mut has_phantom = false;
-    let (mut last_m, mut last_r, mut last_rows) = (None, 0, 0);
-    let (mut midx, mut measure_rows, mut done) = (0usize, 0usize, false);
-    let mut measure_start = 0usize;
-    let mut keysounds = std::mem::take(&mut chart_notes.keysounds);
-
-    {
-        let mut finish_measure =
-            |output: &mut Vec<u8>,
-             measure_start: usize,
-             source_rows: usize,
-             measure: usize,
-             keysounds: &mut KeysoundPositions| {
-                if source_rows == 0 {
-                    densities.push(0);
-                    return;
-                }
-                let rows = reduce_output_measure::<L>(output, measure_start, source_rows);
-                if NOTES {
-                    keysounds.finish_measure(source_rows, rows);
-                }
-                if BEATS {
-                    append_row_beats(&mut beats, measure, rows);
-                }
-                let mut density = 0usize;
-                for row in 0..rows {
-                    let offset = measure_start + row * (L + 1);
-                    // The parser appends exactly L note bytes followed by one newline.
-                    let line: &[u8; L] = output[offset..offset + L]
-                        .try_into()
-                        .expect("minimized row width should match its lane count");
-                    let count = if NOTES {
-                        count_line_notes(
-                            line,
-                            &mut stats,
-                            &mut holds,
-                            &mut ends,
-                            &mut phantom_depths,
-                            &mut has_phantom,
-                            &mut object_depths,
-                            chart_notes,
-                        )
-                    } else {
-                        count_line(
-                            line,
-                            &mut stats,
-                            &mut holds,
-                            &mut ends,
-                            &mut phantom_depths,
-                            &mut has_phantom,
-                            &mut object_depths,
-                        )
-                    };
-                    density += usize::from(count.density);
-                    if count.object {
-                        (last_m, last_r, last_rows) = (Some(measure), row, rows);
-                    }
-                }
-                densities.push(density);
-            };
-
-        let mut line_off = 0usize;
-        loop {
-            if let Some((row, _)) = next_taps::<L>(data, &mut line_off) {
-                output.extend_from_slice(row);
-                measure_rows += 1;
-                continue;
+    let mut counter = RowCounter::<L>::new();
+    let (mut start, mut rows) = (0usize, 0usize);
+    let mut line_off = 0usize;
+    loop {
+        if let Some(row) = next_cells::<L>(data, &mut line_off) {
+            push_row_text(&mut out.text, row);
+            rows += 1;
+            continue;
+        }
+        let Some(raw) = next_line(data, &mut line_off) else {
+            break;
+        };
+        let line = skip_ws(raw);
+        if line.is_empty() || line[0] == b'/' {
+            continue;
+        }
+        match line[0] {
+            b',' => {
+                finish_text_measure::<L, BEATS, NOTES>(
+                    &mut out,
+                    start,
+                    rows,
+                    &mut counter,
+                    chart_notes,
+                );
+                out.text.extend_from_slice(b",\n");
+                (start, rows) = (out.text.len(), 0);
             }
-            let Some(raw) = next_line(data, &mut line_off) else {
-                break;
-            };
-            let line = skip_ws(raw);
-            if line.is_empty() || line[0] == b'/' {
-                continue;
-            }
-            match line[0] {
-                b',' | b';' => {
-                    finish_measure(
-                        &mut output,
-                        measure_start,
-                        measure_rows,
-                        midx,
-                        &mut keysounds,
-                    );
-                    if line[0] == b';' {
-                        done = true;
-                        break;
-                    }
-                    output.extend_from_slice(b",\n");
-                    midx += 1;
-                    measure_rows = 0;
-                    measure_start = output.len();
-                }
-                _ => {
-                    let row: [u8; L] = if NOTES {
-                        keysounds.parse_row(line, measure_rows)
-                    } else {
-                        parse_note_row(line)
-                    };
-                    output.extend_from_slice(&row);
-                    output.push(b'\n');
-                    measure_rows += 1;
-                }
+            b';' => break,
+            _ => {
+                let row = if NOTES {
+                    chart_notes.keysounds.parse_row(line, rows)
+                } else {
+                    parse_note_row(line)
+                };
+                push_row_text::<L>(&mut out.text, &row);
+                rows += 1;
             }
         }
-        if !done {
-            finish_measure(
-                &mut output,
-                measure_start,
-                measure_rows,
-                midx,
-                &mut keysounds,
-            );
-        }
     }
-
-    has_phantom |= phantom_depths.iter().any(|&depth| depth != 0);
-    if holds > 0 && (holds != ends || has_phantom) {
-        let rows = parse_minimized_rows::<L>(&output);
-        let step_count = stats.total_steps;
-        stats = recalc_phantom_stats(&rows);
-        stats.total_steps = step_count;
-    }
-
+    finish_text_measure::<L, BEATS, NOTES>(&mut out, start, rows, &mut counter, chart_notes);
     if NOTES {
-        chart_notes.keysounds = keysounds;
         chart_notes.finish();
     }
 
-    let last = calc_last_beat(last_m, last_r, last_rows);
-    (output, stats, densities, beats, last)
+    counter.finish();
+    let is_judged = counter.is_judged();
+    let recount = || recalc_phantom_stats(&parse_minimized_rows::<L>(&out.text));
+    let stats = counter.into_stats(recount);
+    (out.finish(stats), is_judged)
 }
 
 #[must_use]
@@ -1562,6 +1436,10 @@ fn minimize_timing_rows<const L: usize>(data: &[u8]) -> (Vec<[u8; L]>, Vec<f32>,
     (rows, beats, has_holds)
 }
 
+/// Owned output from minimization: text, statistics, measure densities, row beats,
+/// and the last beat with an object.
+pub type MinimizedText = (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64);
+
 /// Owned output from typed-row minimization.
 pub type MinimizedTypedRows<const L: usize> =
     (Vec<u8>, ArrowStats, Vec<usize>, Vec<[u8; L]>, Vec<f32>, f64);
@@ -1577,6 +1455,7 @@ pub fn minimize_rows_typed<const L: usize>(data: &[u8]) -> MinimizedTypedRows<L>
 #[derive(Default)]
 pub struct TypedRowsScratch<const L: usize> {
     rows: Vec<[u8; L]>,
+    is_judged: bool,
 }
 
 impl<const L: usize> TypedRowsScratch<L> {
@@ -1586,9 +1465,18 @@ impl<const L: usize> TypedRowsScratch<L> {
         &self.rows
     }
 
+    /// Whether the latest call's statistics are also the timing-aware ones on a
+    /// chart where every row is judged.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn is_judged(&self) -> bool {
+        self.is_judged
+    }
+
     /// Clears prior rows while retaining their allocation.
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.is_judged = false;
     }
 
     /// Capacity of the retained typed-row output buffer.
@@ -1602,6 +1490,7 @@ impl<const L: usize> core::fmt::Debug for TypedRowsScratch<L> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TypedRowsScratch")
             .field("row_capacity", &self.rows.capacity())
+            .field("is_judged", &self.is_judged)
             .finish()
     }
 }
@@ -1614,7 +1503,7 @@ impl<const L: usize> core::fmt::Debug for TypedRowsScratch<L> {
 pub fn minimize_rows_typed_in<const L: usize>(
     data: &[u8],
     scratch: &mut TypedRowsScratch<L>,
-) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
+) -> MinimizedText {
     let mut chart_notes = ChartNotesScratch::default();
     minimize_rows_typed_in_impl::<L, false>(ChartRows::Text(data), scratch, &mut chart_notes)
 }
@@ -1624,7 +1513,7 @@ pub fn minimize_rows_typed_in_notes<const L: usize>(
     data: &[u8],
     scratch: &mut TypedRowsScratch<L>,
     chart_notes: &mut ChartNotesScratch,
-) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
+) -> MinimizedText {
     chart_notes.begin(L, data.len() / (L + 1));
     minimize_rows_typed_in_impl::<L, true>(ChartRows::Text(data), scratch, chart_notes)
 }
@@ -1636,7 +1525,7 @@ pub fn minimize_routine_rows_in<const L: usize>(
     chart: &RoutineChart,
     scratch: &mut TypedRowsScratch<L>,
     notes: Option<&mut ChartNotesScratch>,
-) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
+) -> MinimizedText {
     let input = ChartRows::Routine(chart);
     if let Some(notes) = notes {
         notes.begin(L, 0);
@@ -1668,10 +1557,9 @@ pub fn minimize_routine_rows_in<const L: usize>(
     }
 }
 
-pub(crate) fn minimize_routine(
-    data: &[u8],
-    lanes: usize,
-) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
+// Routine charts are rare. Inlined, this would give every caller its large frame.
+#[inline(never)]
+pub(crate) fn minimize_routine(data: &[u8], lanes: usize) -> MinimizedText {
     let chart = RoutineChart::parse(data, lanes);
     match lanes {
         8 => minimize_routine_rows_in::<8>(&chart, &mut TypedRowsScratch::default(), None),
@@ -1684,33 +1572,22 @@ fn minimize_rows_typed_in_impl<const L: usize, const NOTES: bool>(
     input: ChartRows<'_>,
     scratch: &mut TypedRowsScratch<L>,
     chart_notes: &mut ChartNotesScratch,
-) -> (Vec<u8>, ArrowStats, Vec<usize>, Vec<f32>, f64) {
-    let capacity = match input {
-        ChartRows::Text(data) => data.len() / (L + 1),
-        ChartRows::Routine(chart) => chart.measure_count() * 3,
-    };
+) -> MinimizedText {
     scratch.clear();
-    let TypedRowsScratch { rows } = scratch;
-    rows.reserve(capacity);
-    let mut beats = Vec::with_capacity(capacity);
-    let (mut last_m, mut last_r, mut last_rows) = (None, 0, 0);
-
-    let mut on_rows = |m, r| append_row_beats(&mut beats, m, r);
-    let mut on_line = |_: &[u8; L], m, r, row_count, has_object| {
-        if has_object {
-            (last_m, last_r, last_rows) = (Some(m), r, row_count);
+    let rows = &mut scratch.rows;
+    let mut counter = RowCounter::new();
+    let out = match input {
+        ChartRows::Text(data) => minimize_text::<L, NOTES>(data, rows, &mut counter, chart_notes),
+        ChartRows::Routine(chart) => {
+            minimize_routine_core::<L, NOTES>(chart, rows, &mut counter, chart_notes)
         }
     };
-
-    let (out, stats, dens) = process_chart_in_impl::<L, NOTES, true, _, _>(
-        input,
-        rows,
-        &mut on_rows,
-        &mut on_line,
-        chart_notes,
-    );
-    let last = calc_last_beat(last_m, last_r, last_rows);
-    (out, stats, dens, beats, last)
+    if NOTES {
+        chart_notes.finish();
+    }
+    counter.finish();
+    scratch.is_judged = counter.is_judged();
+    out.finish(counter.into_stats(|| recalc_phantom_stats(rows)))
 }
 
 /// Owned output from four-lane minimization with packed note masks.
@@ -1726,26 +1603,12 @@ pub type MinimizedChartRows = (
 
 #[must_use]
 pub fn minimize_chart_rows_bits(data: &[u8]) -> MinimizedChartRows {
-    let mut beats = Vec::with_capacity(data.len() / 5);
-    let mut rows = Vec::with_capacity(beats.capacity());
-    let mut bits = Vec::with_capacity(beats.capacity());
-    let (mut last_m, mut last_r, mut last_rows) = (None, 0, 0);
-
-    let mut on_rows = |m, r| append_row_beats(&mut beats, m, r);
-    let mut on_line = |line: &[u8; 4], m, r, row_count, has_object| {
-        rows.push(*line);
-        let mask = u8::from(is_note(line[0]))
-            | (u8::from(is_note(line[1])) << 1)
-            | (u8::from(is_note(line[2])) << 2)
-            | (u8::from(is_note(line[3])) << 3);
-        bits.push(mask);
-        if has_object {
-            (last_m, last_r, last_rows) = (Some(m), r, row_count);
-        }
+    let (out, stats, dens, rows, beats, last) = minimize_rows_typed::<4>(data);
+    let mask = |row: &[u8; 4]| {
+        let lanes = row.iter().rev();
+        lanes.fold(0, |mask, &ch| mask << 1 | u8::from(is_note(ch)))
     };
-
-    let (out, stats, dens) = process_chart::<4, _, _>(data, &mut on_rows, &mut on_line);
-    let last = calc_last_beat(last_m, last_r, last_rows);
+    let bits = rows.iter().map(mask).collect();
     (out, stats, dens, rows, beats, last, bits)
 }
 
@@ -1758,8 +1621,7 @@ fn minimize_hash_impl<const L: usize>(data: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(data.len());
     for_each_minimized_measure::<L, _>(data, |_, measure, separator| {
         for line in measure {
-            output.extend_from_slice(line);
-            output.push(b'\n');
+            push_row_text(&mut output, line);
         }
         if separator {
             output.extend_from_slice(b",\n");
@@ -1898,7 +1760,7 @@ where
     let (mut spaced, mut done) = (true, false);
     let mut line_off = 0usize;
     loop {
-        if let Some((_, taps)) = next_taps::<L>(data, &mut line_off) {
+        if let Some(taps) = next_taps::<L>(data, &mut line_off) {
             spaced &= taps != 0;
             continue;
         }
@@ -2116,7 +1978,7 @@ fn judgable_stats<'a, const L: usize>(
                 return None;
             }
             if mask != 0 {
-                add_tap_counts(&mut stats, mask, active);
+                add_tap_counts(&mut stats, mask, 1, active);
             }
             continue;
         }
@@ -2720,6 +2582,106 @@ mod tests {
             count_only,
             (expected_chart, expected_stats, expected_densities)
         );
+    }
+
+    // A chart of eight rows whose cells follow from `seed`. Tails mostly close open
+    // heads, so that many charts have paired holds.
+    fn seeded_chart<const L: usize>(mut seed: u32) -> Vec<u8> {
+        let mut next = |bound: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % bound
+        };
+        let mut open = [false; L];
+        let mut data = Vec::new();
+        for row in 0..8 {
+            let mut line = [b'0'; L];
+            for (cell, open) in line.iter_mut().zip(&mut open) {
+                *cell = match next(24) {
+                    _ if *open && (row == 7 || next(3) == 0) => b'3',
+                    _ if *open => b'0',
+                    0..5 => b'1',
+                    5..8 if row < 7 => b"24"[next(2) as usize],
+                    8 => b"MmFfK"[next(5) as usize],
+                    9 if next(8) == 0 => b"LlM23"[next(5) as usize],
+                    _ => b'0',
+                };
+                *open = matches!(cell, b'2' | b'4') || *open && *cell != b'3';
+            }
+            data.extend_from_slice(&line);
+            data.push(b'\n');
+        }
+        data
+    }
+
+    fn assert_judged_stats_match_timing_pass<const L: usize>(data: &[u8]) -> bool {
+        let ((text, stats, _, beats, _), is_judged) = minimize_chart_judged(data, L, None);
+        let mut scratch = TypedRowsScratch::<L>::default();
+        assert_eq!(minimize_rows_typed_in(data, &mut scratch).1, stats);
+        assert_eq!(scratch.is_judged(), is_judged);
+        if is_judged {
+            let timing = timing(None);
+            let judged = compute_timing_aware_stats_with_row_to_beat(&text, L, &timing, &beats);
+            let text = String::from_utf8_lossy(data);
+            assert_eq!(stats, judged, "{text}");
+            assert_eq!(stats, recalc_phantom_stats(scratch.rows()), "{text}");
+        }
+        is_judged
+    }
+
+    #[test]
+    fn judged_stats_match_timing_pass() {
+        let count = |judged: fn(&[u8]) -> bool, chart: fn(u32) -> Vec<u8>| {
+            (0..4_000).filter(|&seed| judged(&chart(seed))).count()
+        };
+        let judged = [
+            count(
+                assert_judged_stats_match_timing_pass::<4>,
+                seeded_chart::<4>,
+            ),
+            count(
+                assert_judged_stats_match_timing_pass::<5>,
+                seeded_chart::<5>,
+            ),
+            count(
+                assert_judged_stats_match_timing_pass::<8>,
+                seeded_chart::<8>,
+            ),
+        ];
+        assert!(judged.iter().all(|judged| (500..3_900).contains(judged)));
+    }
+
+    #[test]
+    fn unjudged_rows_need_the_timing_pass() {
+        let nested = b"2000\n".repeat(9).into_iter().chain(b"3000\n".repeat(9));
+        for (data, is_judged) in [
+            (b"2220\n0001\n3330\n;".to_vec(), true),
+            (b"2220\n000M\n3330\n;".to_vec(), false),
+            (b"2200\n000M\n3300\n;".to_vec(), true),
+            (b"2000\n1000\n3000\n;".to_vec(), false),
+            (b"2000\n0000\n;".to_vec(), false),
+            (b"1000\nL000\n;".to_vec(), false),
+            (nested.collect(), false),
+        ] {
+            assert_eq!(assert_judged_stats_match_timing_pass::<4>(&data), is_judged);
+        }
+    }
+
+    #[test]
+    fn line_endings_minimize_alike() {
+        let data = seeded_chart::<4>(1).repeat(3);
+        let padded = |end: &[u8]| {
+            let lines = data.split_inclusive(|&byte| byte == b'\n');
+            lines
+                .flat_map(|line| line[..4].iter().chain(end).copied())
+                .collect::<Vec<_>>()
+        };
+        let expected = minimize_chart_count_rows(&data, 4);
+        for end in [&b"\r\n"[..], b" \n", b"\t\r\n", b"//\n", b"\n\n"] {
+            let data = padded(end);
+            assert_eq!(minimize_chart_count_rows(&data, 4), expected);
+            let mut scratch = TypedRowsScratch::<4>::default();
+            assert_eq!(minimize_rows_typed_in(&data, &mut scratch), expected);
+        }
     }
 
     fn assert_typed_in_matches_owned<const L: usize>(data: &[u8]) {

@@ -30,8 +30,7 @@ use crate::stats::{
     RADAR_CATEGORY_COUNT, StreamCounts, compute_stream_outputs_with_scratch,
     compute_timing_aware_stats_from_rows_with_row_to_beat,
     compute_timing_aware_stats_no_holds_from_rows, compute_timing_aware_stats_with_row_to_beat,
-    minimize_chart_count_rows, minimize_chart_count_rows_notes, minimize_rows_typed_in,
-    minimize_rows_typed_in_notes,
+    minimize_rows_typed_in, minimize_rows_typed_in_notes,
 };
 use crate::tech::parse_tech_notation;
 use crate::timing::{
@@ -567,6 +566,18 @@ fn chart_metadata_strings(
     }
 }
 
+fn minimize_typed<const L: usize>(
+    data: &[u8],
+    rows: &mut stats::TypedRowsScratch<L>,
+    notes: Option<&mut stats::ChartNotesScratch>,
+) -> stats::MinimizedText {
+    if let Some(notes) = notes {
+        minimize_rows_typed_in_notes(data, rows, notes)
+    } else {
+        minimize_rows_typed_in(data, rows)
+    }
+}
+
 /// Processes a single chart's data to produce a `ChartSummary`.
 // Field-for-field chart assembly is kept together to make every output value
 // auditable against the source format.
@@ -655,43 +666,29 @@ fn build_chart_summary<'a>(
     let rows_collected = compute_patterns || want_parity_rows;
     rows4.clear();
     rows8.clear();
+    let notes = collect_notes.then_some(&mut *chart_notes);
+    let mut stats_are_judged = false;
     let (mut minimized_chart, mut stats, measure_densities, row_to_beat, last_beat) =
         if let Some(routine) = &routine {
-            let notes = collect_notes.then_some(&mut *chart_notes);
             if lanes == 8 {
                 stats::minimize_routine_rows_in(routine, rows8, notes)
             } else {
-                stats::minimize_routine_rows_in::<10>(routine, &mut Default::default(), notes)
+                stats::minimize_routine_rows_in::<10>(
+                    routine,
+                    &mut stats::TypedRowsScratch::default(),
+                    notes,
+                )
             }
-        } else if compute_patterns {
-            let (chart, stats, densities, row_to_beat, last_beat) = if collect_notes {
-                minimize_rows_typed_in_notes::<4>(chart_data, rows4, chart_notes)
-            } else {
-                minimize_rows_typed_in::<4>(chart_data, rows4)
-            };
-            (chart, stats, densities, row_to_beat, last_beat)
-        } else if !want_parity_rows {
-            let (chart, stats, densities, row_to_beat, last_beat) = if collect_notes {
-                minimize_chart_count_rows_notes(chart_data, lanes, chart_notes)
-            } else {
-                minimize_chart_count_rows(chart_data, lanes)
-            };
-            (chart, stats, densities, row_to_beat, last_beat)
+        } else if !rows_collected {
+            let (minimized, is_judged) = stats::minimize_chart_judged(chart_data, lanes, notes);
+            stats_are_judged = is_judged;
+            minimized
         } else if lanes == 8 {
-            let (chart, stats, densities, row_to_beat, last_beat) = if collect_notes {
-                minimize_rows_typed_in_notes::<8>(chart_data, rows8, chart_notes)
-            } else {
-                minimize_rows_typed_in::<8>(chart_data, rows8)
-            };
-            (chart, stats, densities, row_to_beat, last_beat)
+            minimize_typed(chart_data, rows8, notes)
         } else {
-            let (chart, stats, densities, row_to_beat, last_beat) = if collect_notes {
-                minimize_rows_typed_in_notes::<4>(chart_data, rows4, chart_notes)
-            } else {
-                minimize_rows_typed_in::<4>(chart_data, rows4)
-            };
-            (chart, stats, densities, row_to_beat, last_beat)
+            minimize_typed(chart_data, rows4, notes)
         };
+    stats_are_judged |= rows4.is_judged() || rows8.is_judged();
     let rows4 = rows4.rows();
     let rows8 = rows8.rows();
     if let Some(pos) = minimized_chart.iter().rposition(|&b| b != b'\n') {
@@ -928,8 +925,8 @@ fn build_chart_summary<'a>(
     }
 
     let raw_holding = stats.holding;
-    let reuse_base_stats =
-        stats.holds == 0 && stats.rolls == 0 && stats.lifts == 0 && !has_nonjudgable_rows(timing);
+    let reuse_base_stats = !has_nonjudgable_rows(timing)
+        && (stats_are_judged || stats.holds == 0 && stats.rolls == 0 && stats.lifts == 0);
     let has_hold_notes = stats.holds != 0 || stats.rolls != 0;
     let text_stats = || {
         if has_hold_notes {

@@ -19,11 +19,10 @@
 // Capacity is fixed at TAP_SHAPES orders (under 4 KiB inline). Layers outside
 // the set use the slower loops, so lookups never insert, evict, or allocate, and
 // every row does the same bounded amount of work.
-use super::tap_list::{
-    TapEdges, charge_footswitch, continues_run, is_plain_tap, rank_cost, ranked_cost,
-};
+use super::tap_list::{charge_footswitch, continues_run, is_plain_tap, rank_cost, ranked_cost};
+use super::tap_row::{FOOT_SLOTS, TapStates};
 use super::{
-    FOOT_MASKS, MAX_COLUMNS, Row, SIDESWITCH_WEIGHT, SINGLE_COLS, SINGLE_PRED_SHIFT, StageLayout,
+    FOOT_MASKS, Row, SIDESWITCH_WEIGHT, SINGLE_COLS, SINGLE_PRED_SHIFT, StageLayout,
     StepParityGenerator, TAP_FEET, foot_idx, layout_movement_cost, tap_footswitch_cost,
     tap_jack_cost,
 };
@@ -99,7 +98,7 @@ const SLOT_KEYS: [[u32; TAP_LAYER]; SINGLE_COLS] = {
     keys
 };
 
-// A tap layer in insertion order, with states named as in `tap_list`.
+// A tap layer in insertion order, with states named as in `tap_row`.
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Layer {
     col: usize,
@@ -124,7 +123,7 @@ fn lane_of(col: usize, target: usize) -> usize {
 }
 
 const fn wide_slot(col: usize, slot: usize) -> usize {
-    slot / LANES * MAX_COLUMNS + LANE_COLS[col][slot % LANES] as usize
+    slot / LANES * FOOT_SLOTS + LANE_COLS[col][slot % LANES] as usize
 }
 
 // Packs the tapped column and each rank's slot.
@@ -133,8 +132,8 @@ fn layer_code(col: usize, slots: &[u8; TAP_LAYER]) -> u32 {
     // Lanes ascend past the tapped column, which itself maps to the last lane.
     slots.iter().fold(col as u32, |code, &slot| {
         let (foot, other) = (
-            usize::from(slot) / MAX_COLUMNS,
-            usize::from(slot) % MAX_COLUMNS,
+            usize::from(slot) / FOOT_SLOTS,
+            usize::from(slot) % FOOT_SLOTS,
         );
         let lane = if other == col {
             UNPLACED
@@ -149,13 +148,13 @@ const fn code_slot(code: u32, rank: usize) -> usize {
     (code >> ((TAP_LAYER - 1 - rank) * 3)) as usize % TAP_LAYER
 }
 
-fn tap_layer(edges: &[TapEdges], layer: &Layer, col: usize) -> Layer {
+fn tap_layer(states: &TapStates, layer: &Layer, col: usize) -> Layer {
     let mut out = Layer {
         col,
         ..Layer::default()
     };
     for &slot in &layer.slots[..layer.len] {
-        for edge in &edges[layer.col * SINGLE_COLS + col][usize::from(slot)] {
+        for edge in states.edges_after(layer.col, usize::from(slot), col) {
             out.push(edge.slot);
         }
     }
@@ -164,9 +163,9 @@ fn tap_layer(edges: &[TapEdges], layer: &Layer, col: usize) -> Layer {
 
 // Walks every tap layer reachable from the chart start and from the two jumps
 // that cannot be bracketed.
-fn reachable_layers(edges: &[TapEdges]) -> [Layer; SEEN_LAYERS] {
+fn reachable_layers(states: &TapStates) -> [Layer; SEEN_LAYERS] {
     // Left and right foot columns of the states before the first tap.
-    const NONE: usize = MAX_COLUMNS;
+    const NONE: usize = SINGLE_COLS;
     const SEEDS: [&[(usize, usize)]; 3] = [&[(NONE, NONE)], &[(0, 3), (3, 0)], &[(1, 2), (2, 1)]];
     let mut layers = [Layer::default(); SEEN_LAYERS];
     let mut len = 0;
@@ -187,7 +186,7 @@ fn reachable_layers(edges: &[TapEdges]) -> [Layer; SEEN_LAYERS] {
             for &(left, right) in seed {
                 let stays = |other: usize| if other == NONE { col } else { other };
                 layer.push(stays(right) as u8);
-                layer.push((MAX_COLUMNS + stays(left)) as u8);
+                layer.push((FOOT_SLOTS + stays(left)) as u8);
             }
             found = add(&mut layers, layer);
         }
@@ -195,7 +194,7 @@ fn reachable_layers(edges: &[TapEdges]) -> [Layer; SEEN_LAYERS] {
     let mut index = 0;
     while index < found {
         for col in 0..SINGLE_COLS {
-            let next = tap_layer(edges, &layers[index], col);
+            let next = tap_layer(states, &layers[index], col);
             found = add(&mut layers, next);
         }
         index += 1;
@@ -204,22 +203,21 @@ fn reachable_layers(edges: &[TapEdges]) -> [Layer; SEEN_LAYERS] {
     layers
 }
 
-fn build_move(layout: &StageLayout, edges: &[TapEdges], last: usize, col: usize) -> TapMove {
-    let edges = &edges[last * SINGLE_COLS + col];
+fn build_move(layout: &StageLayout, states: &TapStates, last: usize, col: usize) -> TapMove {
+    let side = f32::from(u8::from(layout.side_mask & 1 << col != 0)) * SIDESWITCH_WEIGHT;
     let costs = |swap: usize| -> FootLanes {
         std::array::from_fn(|foot| {
-            let slot = |lane| wide_slot(last, foot * LANES + lane);
-            std::array::from_fn(|lane| edges[slot(lane)][foot ^ swap].cost)
+            let from = |lane| (last, wide_slot(last, foot * LANES + lane));
+            std::array::from_fn(|lane| states.fixed_cost(from(lane), col, foot ^ swap, side))
         })
     };
     let source = std::array::from_fn(|slot| {
         let foot = slot / LANES;
         let target = wide_slot(col, slot) as u8;
         (foot * LANES..(foot + 1) * LANES)
-            .find(|&from| edges[wide_slot(last, from)][foot].slot == target)
+            .find(|&from| states.edges_after(last, wide_slot(last, from), col)[foot].slot == target)
             .unwrap_or(0) as u8
     });
-    let side = f32::from(u8::from(layout.side_mask & 1 << col != 0)) * SIDESWITCH_WEIGHT;
     TapMove {
         cross: costs(1),
         same: costs(0),
@@ -231,13 +229,13 @@ fn build_move(layout: &StageLayout, edges: &[TapEdges], last: usize, col: usize)
     }
 }
 
-fn build_table(layout: &StageLayout, edges: &[TapEdges]) -> TapTable {
-    let layers = reachable_layers(edges);
+fn build_table(layout: &StageLayout, states: &TapStates) -> TapTable {
+    let layers = reachable_layers(states);
     let full = || layers.iter().filter(|layer| layer.len == TAP_LAYER);
     let code = |layer: &Layer| layer_code(layer.col, &layer.slots);
     let mut table = TapTable {
         moves: std::array::from_fn(|last| {
-            std::array::from_fn(|col| build_move(layout, edges, last, col))
+            std::array::from_fn(|col| build_move(layout, states, last, col))
         }),
         codes: [u32::MAX; TAP_SHAPES],
         tags: [[0; TAP_LAYER]; TAP_SHAPES],
@@ -255,21 +253,28 @@ fn build_table(layout: &StageLayout, edges: &[TapEdges]) -> TapTable {
             table.tags[shape][slot] = (rank * TAP_LAYER + slot) as u8;
         }
         for col in 0..SINGLE_COLS {
-            let result = find_shape(&table, col, &tap_layer(edges, layer, col).slots);
+            let result = find_shape(&table, col, &tap_layer(states, layer, col).slots);
             table.next[shape][col] = result.expect("taps from full layers stay in the set") as u8;
         }
     }
     table
 }
 
-pub(super) fn tap_table(layout: &StageLayout, edges: &[TapEdges]) -> &'static TapTable {
+pub(super) fn tap_table(layout: &StageLayout, states: &TapStates) -> &'static TapTable {
     static TABLE: OnceLock<TapTable> = OnceLock::new();
-    TABLE.get_or_init(|| build_table(layout, edges))
+    TABLE.get_or_init(|| build_table(layout, states))
 }
 
-/// Finds the shape of a full tap layer from its slots in insertion order.
-#[inline(always)]
-pub(super) fn find_shape(table: &TapTable, col: usize, slots: &[u8; TAP_LAYER]) -> Option<usize> {
+/// Finds the shape of a full tap layer without toes from its slots in insertion
+/// order.
+pub(super) fn find_shape(table: &TapTable, col: usize, slots: &[u8]) -> Option<usize> {
+    let slots = <&[u8; TAP_LAYER]>::try_from(slots).ok()?;
+    let has_toe = slots
+        .iter()
+        .any(|&slot| usize::from(slot) % FOOT_SLOTS >= SINGLE_COLS);
+    if has_toe {
+        return None;
+    }
     table.codes.binary_search(&layer_code(col, slots)).ok()
 }
 
@@ -436,13 +441,13 @@ pub(super) fn backtrack_run(
 
 #[cfg(test)]
 mod tests {
-    use super::super::dance_single_cache;
+    use super::super::{dance_single_cache, parity_gen};
     use super::*;
 
     #[test]
     fn tap_tables_stay_compact() {
-        let cache = dance_single_cache();
-        let table = tap_table(&cache.layout, &cache.tap_edges);
+        let g = parity_gen(dance_single_cache(), false);
+        let table = g.tap_table.expect("dance-single has a tap table");
         assert_eq!(size_of::<TapMove>(), 96);
         assert!(size_of::<TapTable>() <= 4_096);
         assert!(table.codes.is_sorted_by(|a, b| a < b));

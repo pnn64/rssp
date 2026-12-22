@@ -1,5 +1,5 @@
-// SHA-1 notation conventionally names its state words a-e and message words
-// w/t/u/v; retaining that notation keeps the unrolled rounds reviewable.
+// SHA-1 notation conventionally names its state words a-e; retaining it keeps
+// the unrolled rounds reviewable.
 #![allow(clippy::many_single_char_names)]
 
 const SHA1_INIT: [u32; 5] = [
@@ -10,12 +10,7 @@ const SHA1_INIT: [u32; 5] = [
     0xc3d2_e1f0,
 ];
 
-const SHA1_K: [[u32; 4]; 4] = [
-    [0x5a82_7999; 4],
-    [0x6ed9_eba1; 4],
-    [0x8f1b_bcdc; 4],
-    [0xca62_c1d6; 4],
-];
+const SHA1_K: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6];
 
 const STREAM_BUFFER_LEN: usize = 8 * 1024;
 
@@ -111,265 +106,225 @@ impl<'a> Sha1Stream<'a> {
     }
 }
 
-#[inline(always)]
-const fn add4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    [
-        a[0].wrapping_add(b[0]),
-        a[1].wrapping_add(b[1]),
-        a[2].wrapping_add(b[2]),
-        a[3].wrapping_add(b[3]),
-    ]
-}
+/// Message words in groups of four, first word lowest.
+#[cfg(target_feature = "sse2")]
+mod words {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86 as simd;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64 as simd;
 
-#[inline(always)]
-const fn xor4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
-}
+    use simd::{
+        __m128i, _mm_add_epi32, _mm_castps_si128, _mm_castsi128_ps, _mm_or_si128, _mm_set_epi32,
+        _mm_set1_epi32, _mm_setzero_si128, _mm_shuffle_ps, _mm_slli_epi32, _mm_slli_si128,
+        _mm_srli_epi32, _mm_srli_si128, _mm_storeu_si128, _mm_unpacklo_epi64, _mm_xor_si128,
+    };
 
-#[inline(always)]
-const fn sha1_first_add(e: u32, w0: [u32; 4]) -> [u32; 4] {
-    let [a, b, c, d] = w0;
-    [e.wrapping_add(a), b, c, d]
-}
+    pub type Words = __m128i;
 
-#[inline(always)]
-const fn sha1msg1(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    let [_, _, w2, w3] = a;
-    let [w4, w5, _, _] = b;
-    [a[0] ^ w2, a[1] ^ w3, a[2] ^ w4, a[3] ^ w5]
-}
-
-#[inline(always)]
-const fn sha1msg2(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    let [x0, x1, x2, x3] = a;
-    let [_, w13, w14, w15] = b;
-
-    let w16 = (x0 ^ w13).rotate_left(1);
-    let w17 = (x1 ^ w14).rotate_left(1);
-    let w18 = (x2 ^ w15).rotate_left(1);
-    let w19 = (x3 ^ w16).rotate_left(1);
-
-    [w16, w17, w18, w19]
-}
-
-#[inline(always)]
-const fn sha1_first_half(abcd: [u32; 4], msg: [u32; 4]) -> [u32; 4] {
-    sha1_first_add(abcd[0].rotate_left(30), msg)
-}
-
-#[inline(always)]
-const fn sha1rnds4c(abcd: [u32; 4], msg: [u32; 4]) -> [u32; 4] {
-    let [mut a, mut b, mut c, mut d] = abcd;
-    let [t, u, v, w] = msg;
-    let mut e = 0u32;
-
-    macro_rules! ch {
-        ($a:expr, $b:expr, $c:expr) => {
-            $c ^ ($a & ($b ^ $c))
-        };
+    #[inline(always)]
+    pub fn zero() -> Words {
+        // SAFETY: SSE2 is enabled for the whole build.
+        unsafe { _mm_setzero_si128() }
     }
 
-    e = e
-        .wrapping_add(a.rotate_left(5))
-        .wrapping_add(ch!(b, c, d))
-        .wrapping_add(t);
-    b = b.rotate_left(30);
-
-    d = d
-        .wrapping_add(e.rotate_left(5))
-        .wrapping_add(ch!(a, b, c))
-        .wrapping_add(u);
-    a = a.rotate_left(30);
-
-    c = c
-        .wrapping_add(d.rotate_left(5))
-        .wrapping_add(ch!(e, a, b))
-        .wrapping_add(v);
-    e = e.rotate_left(30);
-
-    b = b
-        .wrapping_add(c.rotate_left(5))
-        .wrapping_add(ch!(d, e, a))
-        .wrapping_add(w);
-    d = d.rotate_left(30);
-
-    [b, c, d, e]
-}
-
-#[inline(always)]
-const fn sha1rnds4p(abcd: [u32; 4], msg: [u32; 4]) -> [u32; 4] {
-    let [mut a, mut b, mut c, mut d] = abcd;
-    let [t, u, v, w] = msg;
-    let mut e = 0u32;
-
-    macro_rules! parity {
-        ($a:expr, $b:expr, $c:expr) => {
-            $a ^ $b ^ $c
-        };
+    #[inline(always)]
+    pub fn load(words: [u32; 4]) -> Words {
+        let [a, b, c, d] = words.map(u32::cast_signed);
+        // SAFETY: SSE2 is enabled for the whole build.
+        unsafe { _mm_set_epi32(d, c, b, a) }
     }
 
-    e = e
-        .wrapping_add(a.rotate_left(5))
-        .wrapping_add(parity!(b, c, d))
-        .wrapping_add(t);
-    b = b.rotate_left(30);
-
-    d = d
-        .wrapping_add(e.rotate_left(5))
-        .wrapping_add(parity!(a, b, c))
-        .wrapping_add(u);
-    a = a.rotate_left(30);
-
-    c = c
-        .wrapping_add(d.rotate_left(5))
-        .wrapping_add(parity!(e, a, b))
-        .wrapping_add(v);
-    e = e.rotate_left(30);
-
-    b = b
-        .wrapping_add(c.rotate_left(5))
-        .wrapping_add(parity!(d, e, a))
-        .wrapping_add(w);
-    d = d.rotate_left(30);
-
-    [b, c, d, e]
-}
-
-#[inline(always)]
-const fn sha1rnds4m(abcd: [u32; 4], msg: [u32; 4]) -> [u32; 4] {
-    let [mut a, mut b, mut c, mut d] = abcd;
-    let [t, u, v, w] = msg;
-    let mut e = 0u32;
-
-    macro_rules! maj {
-        ($a:expr, $b:expr, $c:expr) => {
-            ($a & $b) | (($a | $b) & $c)
-        };
+    #[inline(always)]
+    pub fn add_key(words: Words, key: u32) -> [u32; 4] {
+        let mut out = [0; 4];
+        // SAFETY: SSE2 is enabled for the whole build and `out` holds one vector.
+        unsafe {
+            let keyed = _mm_add_epi32(words, _mm_set1_epi32(key.cast_signed()));
+            _mm_storeu_si128(out.as_mut_ptr().cast(), keyed);
+        }
+        out
     }
 
-    e = e
-        .wrapping_add(a.rotate_left(5))
-        .wrapping_add(maj!(b, c, d))
-        .wrapping_add(t);
-    b = b.rotate_left(30);
+    #[inline(always)]
+    pub fn near(w: &[Words; 20], i: usize) -> Words {
+        // SAFETY: SSE2 is enabled for the whole build.
+        unsafe {
+            let back14 = _mm_unpacklo_epi64(_mm_srli_si128::<8>(w[i - 4]), w[i - 3]);
+            let back3 = _mm_srli_si128::<4>(w[i - 1]);
+            let mixed = _mm_xor_si128(
+                _mm_xor_si128(w[i - 4], back14),
+                _mm_xor_si128(w[i - 2], back3),
+            );
+            let turned = _mm_or_si128(_mm_add_epi32(mixed, mixed), _mm_srli_epi32::<31>(mixed));
+            // The last word also mixes in the first one, which is only known now.
+            let first = _mm_slli_si128::<12>(mixed);
+            let late = _mm_or_si128(_mm_slli_epi32::<2>(first), _mm_srli_epi32::<30>(first));
+            _mm_xor_si128(turned, late)
+        }
+    }
 
-    d = d
-        .wrapping_add(e.rotate_left(5))
-        .wrapping_add(maj!(a, b, c))
-        .wrapping_add(u);
-    a = a.rotate_left(30);
-
-    c = c
-        .wrapping_add(d.rotate_left(5))
-        .wrapping_add(maj!(e, a, b))
-        .wrapping_add(v);
-    e = e.rotate_left(30);
-
-    b = b
-        .wrapping_add(c.rotate_left(5))
-        .wrapping_add(maj!(d, e, a))
-        .wrapping_add(w);
-    d = d.rotate_left(30);
-
-    [b, c, d, e]
-}
-
-#[inline(always)]
-fn sha1_digest_round_x4<const I: usize>(abcd: [u32; 4], work: [u32; 4]) -> [u32; 4] {
-    let work = add4(work, SHA1_K[I]);
-    match I {
-        0 => sha1rnds4c(abcd, work),
-        1 | 3 => sha1rnds4p(abcd, work),
-        2 => sha1rnds4m(abcd, work),
-        _ => unreachable!(),
+    #[inline(always)]
+    pub fn far(w: &[Words; 20], i: usize) -> Words {
+        // SAFETY: SSE2 is enabled for the whole build.
+        unsafe {
+            let back6 = _mm_castps_si128(_mm_shuffle_ps::<0b01_00_11_10>(
+                _mm_castsi128_ps(w[i - 2]),
+                _mm_castsi128_ps(w[i - 1]),
+            ));
+            let mixed = _mm_xor_si128(
+                _mm_xor_si128(back6, w[i - 4]),
+                _mm_xor_si128(w[i - 7], w[i - 8]),
+            );
+            _mm_or_si128(_mm_slli_epi32::<2>(mixed), _mm_srli_epi32::<30>(mixed))
+        }
     }
 }
 
+/// Message words in groups of four, first word lowest.
+#[cfg(not(target_feature = "sse2"))]
+mod words {
+    pub type Words = [u32; 4];
+
+    #[inline(always)]
+    pub const fn zero() -> Words {
+        [0; 4]
+    }
+
+    #[inline(always)]
+    pub const fn load(words: [u32; 4]) -> Words {
+        words
+    }
+
+    #[inline(always)]
+    pub fn add_key(words: Words, key: u32) -> [u32; 4] {
+        words.map(|word| word.wrapping_add(key))
+    }
+
+    #[inline(always)]
+    pub fn near(w: &[Words; 20], i: usize) -> Words {
+        let mut out = [0; 4];
+        for lane in 0..4 {
+            let back = |distance: usize| {
+                let at = 4 * i + lane - distance;
+                w[at / 4][at % 4]
+            };
+            let back3 = if lane == 3 { out[0] } else { back(3) };
+            out[lane] = (back3 ^ back(8) ^ back(14) ^ back(16)).rotate_left(1);
+        }
+        out
+    }
+
+    #[inline(always)]
+    pub fn far(w: &[Words; 20], i: usize) -> Words {
+        let back6 = [w[i - 2][2], w[i - 2][3], w[i - 1][0], w[i - 1][1]];
+        std::array::from_fn(|lane| {
+            (back6[lane] ^ w[i - 4][lane] ^ w[i - 7][lane] ^ w[i - 8][lane]).rotate_left(2)
+        })
+    }
+}
+
+#[inline(always)]
+const fn choose(b: u32, c: u32, d: u32) -> u32 {
+    d ^ (b & (c ^ d))
+}
+
+#[inline(always)]
+const fn parity(b: u32, c: u32, d: u32) -> u32 {
+    b ^ c ^ d
+}
+
+#[inline(always)]
+const fn majority(b: u32, c: u32, d: u32) -> u32 {
+    // The two terms share no bits, so adding them equals or-ing them.
+    (b & c).wrapping_add(d & (b ^ c))
+}
+
+macro_rules! round {
+    ($mix:ident, $wk:expr, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident) => {
+        $e = $e
+            .wrapping_add($wk)
+            .wrapping_add($a.rotate_left(5))
+            .wrapping_add($mix($b, $c, $d));
+        $b = $b.rotate_left(30);
+    };
+}
+
+// Four rounds right after computing their words, so both overlap in the CPU.
+// Renaming the state between rounds replaces moving it.
 macro_rules! rounds4 {
-    ($h0:ident, $h1:ident, $wk:expr, $i:literal) => {
-        sha1_digest_round_x4::<$i>($h0, sha1_first_half($h1, $wk))
+    ($mix:ident, $w:ident, $i:expr, $words:expr, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident) => {
+        $w[$i] = $words;
+        let wk = words::add_key($w[$i], SHA1_K[$i / 5]);
+        round!($mix, wk[0], $a, $b, $c, $d, $e);
+        round!($mix, wk[1], $e, $a, $b, $c, $d);
+        round!($mix, wk[2], $d, $e, $a, $b, $c);
+        round!($mix, wk[3], $c, $d, $e, $a, $b);
     };
 }
 
-macro_rules! schedule {
-    ($v0:expr, $v1:expr, $v2:expr, $v3:expr) => {
-        sha1msg2(xor4(sha1msg1($v0, $v1), $v2), $v3)
+/// Words 16..32 follow the standard recurrence. Later words use its square,
+/// `w[t] = rol2(w[t-6] ^ w[t-16] ^ w[t-28] ^ w[t-32])`, whose four lanes do not
+/// depend on each other.
+#[inline(always)]
+fn sha1_compress_block(state: &mut [u32; 5], block: &[u8; 64]) {
+    let bytes = block.as_chunks::<4>().0;
+    let load = |i: usize| {
+        words::load(std::array::from_fn(|lane| {
+            u32::from_be_bytes(bytes[4 * i + lane])
+        }))
     };
-}
+    let mut w = [words::zero(); 20];
+    let [mut a, mut b, mut c, mut d, mut e] = *state;
 
-macro_rules! schedule_rounds4 {
-    (
-        $h0:ident, $h1:ident,
-        $w0:expr, $w1:expr, $w2:expr, $w3:expr, $w4:expr,
-        $i:literal
-    ) => {
-        $w4 = schedule!($w0, $w1, $w2, $w3);
-        $h1 = rounds4!($h0, $h1, $w4, $i);
-    };
-}
+    rounds4!(choose, w, 0, load(0), a, b, c, d, e);
+    rounds4!(choose, w, 1, load(1), b, c, d, e, a);
+    rounds4!(choose, w, 2, load(2), c, d, e, a, b);
+    rounds4!(choose, w, 3, load(3), d, e, a, b, c);
+    rounds4!(choose, w, 4, words::near(&w, 4), e, a, b, c, d);
 
-#[inline(always)]
-fn sha1_digest_block_u32(state: &mut [u32; 5], block: &[u32; 16]) {
-    let mut w0 = [block[0], block[1], block[2], block[3]];
-    let mut w1 = [block[4], block[5], block[6], block[7]];
-    let mut w2 = [block[8], block[9], block[10], block[11]];
-    let mut w3 = [block[12], block[13], block[14], block[15]];
-    #[allow(clippy::needless_late_init)]
-    let mut w4;
+    rounds4!(parity, w, 5, words::near(&w, 5), a, b, c, d, e);
+    rounds4!(parity, w, 6, words::near(&w, 6), b, c, d, e, a);
+    rounds4!(parity, w, 7, words::near(&w, 7), c, d, e, a, b);
+    rounds4!(parity, w, 8, words::far(&w, 8), d, e, a, b, c);
+    rounds4!(parity, w, 9, words::far(&w, 9), e, a, b, c, d);
 
-    let mut h0 = [state[0], state[1], state[2], state[3]];
-    let mut h1 = sha1_first_add(state[4], w0);
+    rounds4!(majority, w, 10, words::far(&w, 10), a, b, c, d, e);
+    rounds4!(majority, w, 11, words::far(&w, 11), b, c, d, e, a);
+    rounds4!(majority, w, 12, words::far(&w, 12), c, d, e, a, b);
+    rounds4!(majority, w, 13, words::far(&w, 13), d, e, a, b, c);
+    rounds4!(majority, w, 14, words::far(&w, 14), e, a, b, c, d);
 
-    h1 = sha1_digest_round_x4::<0>(h0, h1);
-    h0 = rounds4!(h1, h0, w1, 0);
-    h1 = rounds4!(h0, h1, w2, 0);
-    h0 = rounds4!(h1, h0, w3, 0);
-    schedule_rounds4!(h0, h1, w0, w1, w2, w3, w4, 0);
+    rounds4!(parity, w, 15, words::far(&w, 15), a, b, c, d, e);
+    rounds4!(parity, w, 16, words::far(&w, 16), b, c, d, e, a);
+    rounds4!(parity, w, 17, words::far(&w, 17), c, d, e, a, b);
+    rounds4!(parity, w, 18, words::far(&w, 18), d, e, a, b, c);
+    rounds4!(parity, w, 19, words::far(&w, 19), e, a, b, c, d);
 
-    schedule_rounds4!(h1, h0, w1, w2, w3, w4, w0, 1);
-    schedule_rounds4!(h0, h1, w2, w3, w4, w0, w1, 1);
-    schedule_rounds4!(h1, h0, w3, w4, w0, w1, w2, 1);
-    schedule_rounds4!(h0, h1, w4, w0, w1, w2, w3, 1);
-    schedule_rounds4!(h1, h0, w0, w1, w2, w3, w4, 1);
-
-    schedule_rounds4!(h0, h1, w1, w2, w3, w4, w0, 2);
-    schedule_rounds4!(h1, h0, w2, w3, w4, w0, w1, 2);
-    schedule_rounds4!(h0, h1, w3, w4, w0, w1, w2, 2);
-    schedule_rounds4!(h1, h0, w4, w0, w1, w2, w3, 2);
-    schedule_rounds4!(h0, h1, w0, w1, w2, w3, w4, 2);
-
-    schedule_rounds4!(h1, h0, w1, w2, w3, w4, w0, 3);
-    schedule_rounds4!(h0, h1, w2, w3, w4, w0, w1, 3);
-    schedule_rounds4!(h1, h0, w3, w4, w0, w1, w2, 3);
-    schedule_rounds4!(h0, h1, w4, w0, w1, w2, w3, 3);
-    schedule_rounds4!(h1, h0, w0, w1, w2, w3, w4, 3);
-
-    let e = h1[0].rotate_left(30);
-    let [a, b, c, d] = h0;
-
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-}
-
-#[inline(always)]
-fn bytes_to_u32_be(chunk: &[u8]) -> u32 {
-    u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-}
-
-#[inline(always)]
-fn sha1_compress_block(state: &mut [u32; 5], block: &[u8]) {
-    let mut block_u32 = [0u32; 16];
-    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-        block_u32[i] = bytes_to_u32_be(chunk);
+    for (word, add) in state.iter_mut().zip([a, b, c, d, e]) {
+        *word = word.wrapping_add(add);
     }
-    sha1_digest_block_u32(state, &block_u32);
 }
 
-#[inline(always)]
+// The same rounds, compiled to instructions that need no register copies.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx,bmi1,bmi2")]
+fn sha1_compress_bmi(state: &mut [u32; 5], blocks: &[[u8; 64]]) {
+    for block in blocks {
+        sha1_compress_block(state, block);
+    }
+}
+
 fn sha1_compress(state: &mut [u32; 5], blocks: &[[u8; 64]]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx")
+        && is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+    {
+        // SAFETY: the features this function needs were just detected.
+        unsafe { sha1_compress_bmi(state, blocks) };
+        return;
+    }
     for block in blocks {
         sha1_compress_block(state, block);
     }
@@ -392,14 +347,11 @@ fn sha1_update(state: &mut [u32; 5], buf: &mut [u8; 64], buf_len: &mut usize, da
         0usize
     };
 
-    let data = &data[offset..];
-    for chunk in data.as_chunks::<64>().0 {
-        sha1_compress_block(state, chunk);
-    }
-    let rem = data.len() & 63;
-    if rem != 0 {
-        buf[..rem].copy_from_slice(&data[data.len() - rem..]);
-        *buf_len = rem;
+    let (blocks, rest) = data[offset..].as_chunks::<64>();
+    sha1_compress(state, blocks);
+    if !rest.is_empty() {
+        buf[..rest.len()].copy_from_slice(rest);
+        *buf_len = rest.len();
     }
 }
 
