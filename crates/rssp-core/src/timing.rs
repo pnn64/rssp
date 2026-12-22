@@ -1,5 +1,5 @@
 use crate::bpm::{clean_timing_map_cow, parse_beat_or_row, parse_bpm_map};
-use crate::math::{lrint_f32, lrint_f64, push_dec6_itg, roundtrip_bpm_itg};
+use crate::math::{lrint_f32, lrint_f64, push_dec6_itg, push_row_beats, roundtrip_bpm_itg};
 use crate::parse::parse_offset_seconds;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -931,12 +931,13 @@ fn compute_row_to_beat_impl(minimized_note_data: &[u8]) -> Vec<f32> {
         if num_rows == 0 {
             continue;
         }
-        row_to_beat.reserve(num_rows);
         let measure_start = measure_index as f32 * 4.0;
-        let row_step = 4.0 / num_rows as f32;
-        for row in 0..num_rows {
-            row_to_beat.push((row as f32).mul_add(row_step, measure_start));
-        }
+        push_row_beats(
+            &mut row_to_beat,
+            measure_start,
+            4.0 / num_rows as f32,
+            num_rows,
+        );
     }
     row_to_beat
 }
@@ -2027,6 +2028,10 @@ pub(crate) struct BeatTimeCursorF32<'a> {
     fixed: Option<FixedTimingParts>,
     state: GetBeatStateF32,
     last_target_row: i32,
+    // Rows below this limit precede every pending event, so their time follows
+    // from the settled state and `bps` alone.
+    event_limit: i32,
+    bps: f32,
 }
 
 impl<'a> BeatTimeCursorF32<'a> {
@@ -2040,6 +2045,8 @@ impl<'a> BeatTimeCursorF32<'a> {
                 ..Default::default()
             },
             last_target_row: i32::MIN,
+            event_limit: i32::MIN,
+            bps: 0.0,
         }
     }
 
@@ -2050,6 +2057,21 @@ impl<'a> BeatTimeCursorF32<'a> {
         }
 
         let target_row = beat_to_note_row_f32(target_beat as f32);
+        if (self.last_target_row..self.event_limit).contains(&target_row)
+            && (target_beat as f32) < f32::MAX
+        {
+            self.last_target_row = target_row;
+            let dt = if self.state.is_warping {
+                0.0
+            } else {
+                note_row_to_beat_f32(target_row - self.state.last_row) / self.bps
+            };
+            return f64::from(self.state.last_time + dt) - self.timing.global_offset_sec;
+        }
+        self.time_past_event(target_beat, target_row)
+    }
+
+    fn time_past_event(&mut self, target_beat: f64, target_row: i32) -> f64 {
         if target_row < self.last_target_row {
             self.state = GetBeatStateF32 {
                 last_time: (-self.timing.beat0_offset_sec - self.timing.global_offset_sec) as f32,
@@ -2058,6 +2080,8 @@ impl<'a> BeatTimeCursorF32<'a> {
         }
         let elapsed = get_elapsed_time_f32(self.timing, &mut self.state, target_beat as f32);
         self.last_target_row = target_row;
+        self.event_limit = next_event_limit_f32(self.timing, &self.state);
+        self.bps = state_bps_f32(self.timing, &self.state);
         f64::from(elapsed) - self.timing.global_offset_sec
     }
 }
@@ -2213,13 +2237,39 @@ fn get_elapsed_time(t: &TimingData, state: &mut GetBeatState, target_beat: f64) 
     state.last_time
 }
 
-fn get_elapsed_time_f32(t: &TimingData, state: &mut GetBeatStateF32, target_beat: f32) -> f32 {
-    let find_marker = target_beat < f32::MAX;
-    let mut bps = if state.bpm_idx == 0 {
+fn state_bps_f32(t: &TimingData, state: &GetBeatStateF32) -> f32 {
+    let bpm = if state.bpm_idx == 0 {
         get_bpm_for_row_f32(t, state.last_row)
     } else {
         t.beat_to_time[state.bpm_idx - 1].bpm as f32
-    } / 60.0;
+    };
+    bpm / 60.0
+}
+
+// First row that `find_next_event_f32` would not resolve as a plain marker.
+// Stops and warps on the marker's own row still sort after it.
+fn next_event_limit_f32(t: &TimingData, state: &GetBeatStateF32) -> i32 {
+    let row = |beat: f64| beat_to_note_row_f32(beat as f32);
+    let mut limit = i32::MAX;
+    if state.is_warping {
+        limit = beat_to_note_row_f32(state.warp_destination);
+    }
+    if let Some(point) = t.beat_to_time.get(state.bpm_idx) {
+        limit = limit.min(row(point.beat));
+    }
+    if let Some(delay) = delays(t).get(state.delay_idx) {
+        limit = limit.min(row(delay.beat));
+    }
+    let (stop, warp) = (stops(t).get(state.stop_idx), warps(t).get(state.warp_idx));
+    for event in stop.into_iter().chain(warp) {
+        limit = limit.min(row(event.beat).saturating_add(1));
+    }
+    limit
+}
+
+fn get_elapsed_time_f32(t: &TimingData, state: &mut GetBeatStateF32, target_beat: f32) -> f32 {
+    let find_marker = target_beat < f32::MAX;
+    let mut bps = state_bps_f32(t, state);
     let mut curr_segment = state.bpm_idx + state.warp_idx + state.stop_idx + state.delay_idx;
     let stops = stops(t);
     let delays = delays(t);

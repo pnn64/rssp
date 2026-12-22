@@ -153,10 +153,30 @@ pub const fn lrint_f64(v: f64) -> f64 {
 #[inline(always)]
 #[must_use]
 pub const fn lrint_f32(v: f32) -> i32 {
-    if v.is_finite() {
-        v.round_ties_even() as i32
+    // Adding 1.5 * 2^52 leaves the integer, rounded to nearest even, in the low
+    // mantissa bits. Baseline x86-64 would otherwise make a libm call here.
+    const BIAS: f64 = 6_755_399_441_055_744.0;
+    if v.abs() < 2_147_483_648.0 {
+        (v as f64 + BIAS).to_bits() as i32
+    } else if v.is_finite() {
+        // Already whole, so only saturation remains.
+        v as i32
     } else {
         0
+    }
+}
+
+/// Appends the fused `row * step + start` for each row of a measure, where `step`
+/// divides four beats evenly between the rows.
+#[inline(always)]
+pub(crate) fn push_row_beats(beats: &mut Vec<f32>, start: f32, step: f32, rows: usize) {
+    // Within these limits the f64 sum is exact, so narrowing it rounds once, as
+    // the fused operation does, without a libm call on targets lacking FMA.
+    if rows <= 4096 && (0.0..=1_048_576.0).contains(&start) {
+        let (start, step) = (f64::from(start), f64::from(step));
+        beats.extend((0..rows as i32).map(|row| (f64::from(row) * step + start) as f32));
+    } else {
+        beats.extend((0..rows).map(|row| (row as f32).mul_add(step, start)));
     }
 }
 
@@ -173,7 +193,7 @@ pub fn roundtrip_bpm_itg(bpm: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_dec6_itg, push_dec3_half_up, round_sig_figs_6};
+    use super::{fmt_dec6_itg, push_dec3_half_up, push_row_beats, round_sig_figs_6};
 
     #[test]
     fn round_sig_figs_common_range() {
@@ -189,6 +209,20 @@ mod tests {
     fn round_sig_figs_keeps_fallback_range() {
         assert_eq!(round_sig_figs_6(0.123_456_78), 0.123_457);
         assert_eq!(round_sig_figs_6(1_234_567.8), 1_234_570.0);
+    }
+
+    #[test]
+    fn row_beats_match_fused_steps() {
+        let mut beats = Vec::new();
+        for rows in [1, 3, 4, 7, 12, 48, 192, 1_000, 4_095, 4_096, 4_097] {
+            for start in [0.0, 4.0, 1_020.0, 65_532.0, 1_048_576.0, 1_048_580.0, -4.0] {
+                let step = 4.0 / rows as f32;
+                beats.clear();
+                push_row_beats(&mut beats, start, step, rows);
+                let expected = (0..rows).map(|row| (row as f32).mul_add(step, start).to_bits());
+                assert!(beats.iter().map(|beat| beat.to_bits()).eq(expected));
+            }
+        }
     }
 
     #[test]

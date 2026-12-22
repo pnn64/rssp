@@ -906,10 +906,7 @@ fn append_row_beats(beats: &mut Vec<f32>, midx: usize, rows: usize) {
     if rows == 0 {
         return;
     }
-    let (start, step) = (midx as f32 * 4.0, 4.0 / rows as f32);
-    for r in 0..rows {
-        beats.push((r as f32).mul_add(step, start));
-    }
+    crate::math::push_row_beats(beats, midx as f32 * 4.0, 4.0 / rows as f32, rows);
 }
 
 #[inline(always)]

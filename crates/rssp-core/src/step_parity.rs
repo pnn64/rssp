@@ -5,6 +5,10 @@ use crate::timing::{
     beat_to_note_row_f32, fakes as timing_fakes, fixed_timing_parts, get_time_for_beat_f32,
 };
 
+mod row_step;
+mod tap_list;
+mod tap_run;
+
 const INVALID_COLUMN: i8 = -1;
 const CLM_SECOND_INVALID: f32 = -1.0;
 const HOLD_END_NONE: f32 = -1.0;
@@ -51,11 +55,6 @@ const fn foot_idx(f: Foot) -> usize {
     f as usize
 }
 
-#[inline(always)]
-const fn foot_side(f: Foot) -> u8 {
-    (f as u8 + 1) >> 1
-}
-
 const NUM_FEET: usize = 5;
 const MAX_COLUMNS: usize = 8;
 const PAIR_STRIDE: usize = MAX_COLUMNS + 1;
@@ -93,21 +92,6 @@ const OTHER_PART_OF_FOOT: [Foot; NUM_FEET] = [
     Foot::RightToe,
     Foot::RightHeel,
 ];
-
-// Foot pair for symmetric operations
-struct FootPair {
-    heel: Foot,
-    toe: Foot,
-}
-
-const LEFT_PAIR: FootPair = FootPair {
-    heel: Foot::LeftHeel,
-    toe: Foot::LeftToe,
-};
-const RIGHT_PAIR: FootPair = FootPair {
-    heel: Foot::RightHeel,
-    toe: Foot::RightToe,
-};
 
 const ROW_MAP_MIN_CAP: usize = 256;
 
@@ -538,27 +522,32 @@ const fn row_cost_ctx(row: &Row, layout: &StageLayout) -> RowCostCtx {
     }
 }
 
+#[inline(always)]
+fn tap_footswitch_cost(elapsed: f32) -> f32 {
+    if (SLOW_FOOTSWITCH_THRESHOLD..SLOW_FOOTSWITCH_IGNORE).contains(&elapsed) {
+        let scaled = elapsed - SLOW_FOOTSWITCH_THRESHOLD;
+        (scaled / (SLOW_FOOTSWITCH_THRESHOLD + scaled)) * FOOTSWITCH_WEIGHT
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn tap_jack_cost(elapsed: f32) -> f32 {
+    if elapsed < JACK_THRESHOLD {
+        let scaled = JACK_THRESHOLD - elapsed;
+        if scaled > 0.0 {
+            return (1.0 / scaled - 1.0 / JACK_THRESHOLD) * JACK_WEIGHT;
+        }
+    }
+    0.0
+}
+
 fn tap_cost_ctx<const COLS: usize>(
     layout: &StageLayout,
     hit_col: usize,
     elapsed: f32,
 ) -> TapCostCtx<COLS> {
-    let footswitch = if (SLOW_FOOTSWITCH_THRESHOLD..SLOW_FOOTSWITCH_IGNORE).contains(&elapsed) {
-        let scaled = elapsed - SLOW_FOOTSWITCH_THRESHOLD;
-        (scaled / (SLOW_FOOTSWITCH_THRESHOLD + scaled)) * FOOTSWITCH_WEIGHT
-    } else {
-        0.0
-    };
-    let jack = if elapsed < JACK_THRESHOLD {
-        let scaled = JACK_THRESHOLD - elapsed;
-        if scaled > 0.0 {
-            (1.0 / scaled - 1.0 / JACK_THRESHOLD) * JACK_WEIGHT
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
     // The target column is fixed for the row, so its possible source columns
     // need one division each. Every candidate reuses these exact results.
     let mut movement = [0.0; COLS];
@@ -568,8 +557,8 @@ fn tap_cost_ctx<const COLS: usize>(
         }
     }
     TapCostCtx {
-        footswitch,
-        jack,
+        footswitch: tap_footswitch_cost(elapsed),
+        jack: tap_jack_cost(elapsed),
         movement,
     }
 }
@@ -609,12 +598,11 @@ const START_BASE4: StateBase4 = StateBase4 {
 };
 
 const SINGLE_STATE_COUNT: usize = 1 << 12;
-const SINGLE_LAYER_MAX: usize = 625;
-// Covers common tap/jump layers without retaining the 625-state worst case;
-// hold-heavy charts can still grow to the hard limit.
+// Covers the state bound of every row that places a foot.
 const SINGLE_WORK_CAP: usize = 192;
-const SINGLE_NODE_DENSITY_MAX: usize = 16;
-const SINGLE_NODE_WARM_MAX: usize = 32 * 1024;
+// Ways the unplaced feet can occupy the columns a row leaves open, by the number
+// of open columns: each open column holds one of as many feet, or none.
+const OPEN_COLUMN_STATES: [usize; SINGLE_COLS + 1] = [1, 2, 7, 34, 209];
 const SINGLE_STATE_MASK: u32 = 0xff00_0fff;
 const SINGLE_PRED_SHIFT: u32 = 12;
 const SINGLE_PRED_MASK: u32 = 0x0fff;
@@ -724,21 +712,8 @@ fn state_from_key<const COLS: usize>(key: u32) -> State {
 
     unreachable!("step parity supports only four or eight columns")
 }
-#[inline(always)]
-const fn foot_moved(s: &State, pair: &FootPair) -> bool {
-    let mask = FOOT_MASKS[foot_idx(pair.heel)] | FOOT_MASKS[foot_idx(pair.toe)];
-    (s.moved_mask & mask) != 0
-}
-
-#[inline(always)]
-const fn foot_moved_not_holding(s: &State, pair: &FootPair) -> bool {
-    let mask = FOOT_MASKS[foot_idx(pair.heel)] | FOOT_MASKS[foot_idx(pair.toe)];
-    ((s.moved_mask & !s.holding_mask) & mask) != 0
-}
 
 type FootPlacement = [Foot; MAX_COLUMNS];
-
-const NO_PERMS: [FootPlacement; 1] = [[Foot::None; MAX_COLUMNS]];
 
 #[derive(Debug, Clone)]
 struct StepParityNode {
@@ -754,139 +729,6 @@ struct LayerLink {
 }
 
 // --- Cost Calculations (free functions to avoid borrow issues) ---
-
-fn did_jack(
-    initial: &State,
-    result: &State,
-    pair: &FootPair,
-    heel_col: i8,
-    toe_col: i8,
-    moved: bool,
-    did_jump: bool,
-    pair_moved_not_holding: bool,
-) -> bool {
-    if did_jump || !moved || !pair_moved_not_holding {
-        return false;
-    }
-
-    let check = |col: i8, foot: Foot| -> bool {
-        col > INVALID_COLUMN
-            && initial.combined_columns[col as usize] == foot
-            && (result.holding_mask & FOOT_MASKS[foot_idx(foot)]) == 0
-    };
-
-    check(heel_col, pair.heel) || check(toe_col, pair.toe)
-}
-
-fn calc_action_cost<const CACHED_GEOMETRY: bool>(
-    layout: &StageLayout,
-    initial: &State,
-    result: &State,
-    placement: &FootPlacement,
-    hit: [i8; NUM_FEET],
-    row: &Row,
-    row_ctx: RowCostCtx,
-    elapsed: f32,
-    left_moved_not_holding: bool,
-    right_moved_not_holding: bool,
-    prev_row_has_live_hold: bool,
-    facing_cost: f32,
-    spin_cost: f32,
-) -> f32 {
-    let (lh, lt, rh, rt) = (
-        hit[foot_idx(Foot::LeftHeel)],
-        hit[foot_idx(Foot::LeftToe)],
-        hit[foot_idx(Foot::RightHeel)],
-        hit[foot_idx(Foot::RightToe)],
-    );
-    let (moved_left, moved_right) = (
-        foot_moved(result, &LEFT_PAIR),
-        foot_moved(result, &RIGHT_PAIR),
-    );
-    let did_jump = left_moved_not_holding && right_moved_not_holding;
-    let (jacked_left, jacked_right) = (
-        did_jack(
-            initial,
-            result,
-            &LEFT_PAIR,
-            lh,
-            lt,
-            moved_left,
-            did_jump,
-            left_moved_not_holding,
-        ),
-        did_jack(
-            initial,
-            result,
-            &RIGHT_PAIR,
-            rh,
-            rt,
-            moved_right,
-            did_jump,
-            right_moved_not_holding,
-        ),
-    );
-
-    let mut cost = 0.0;
-    if row_ctx.mine_mask != 0 {
-        cost += calc_mine_cost(result, row);
-    }
-    if row_ctx.has_hold {
-        cost += calc_hold_switch_cost(layout, initial, result, row);
-        cost += calc_bracket_tap_cost(initial, row, lh, lt, rh, rt, elapsed);
-    }
-    if row_ctx.multi_active {
-        cost += calc_bracket_jack_cost(
-            result,
-            moved_left,
-            moved_right,
-            jacked_left,
-            jacked_right,
-            did_jump,
-        );
-    }
-    cost += calc_doublestep_cost(
-        moved_left,
-        moved_right,
-        jacked_left,
-        jacked_right,
-        did_jump,
-        result.holding_mask != 0,
-        left_moved_not_holding,
-        right_moved_not_holding,
-        prev_row_has_live_hold,
-    );
-    if row.note_count >= 2 {
-        cost += calc_slow_bracket_cost(row, moved_left, moved_right, elapsed);
-    }
-    if row_ctx.multi_active {
-        cost += calc_twisted_foot_cost(layout, hit);
-    }
-    cost += if CACHED_GEOMETRY {
-        facing_cost
-    } else {
-        calc_facing_cost(layout, result)
-    };
-    cost += if CACHED_GEOMETRY {
-        spin_cost
-    } else {
-        calc_spin_cost(layout, initial, result)
-    };
-    if row_ctx.mine_mask == 0
-        && (SLOW_FOOTSWITCH_THRESHOLD..SLOW_FOOTSWITCH_IGNORE).contains(&elapsed)
-    {
-        cost += calc_footswitch_cost(initial, placement, row_ctx.active_mask, elapsed);
-    }
-    if row_ctx.side_mask != 0 {
-        cost += calc_sideswitch_cost(initial, result, placement, row_ctx.side_mask);
-    }
-    if row_ctx.mine_mask != 0 {
-        cost += calc_missed_footswitch_cost(row, jacked_left, jacked_right);
-    }
-    cost += calc_jack_cost(moved_left, moved_right, jacked_left, jacked_right, elapsed);
-    cost += calc_big_movements_cost(layout, initial, result, hit, elapsed);
-    cost
-}
 
 #[allow(clippy::fn_params_excessive_bools)] // Hot flags stay in registers.
 fn calc_tap_cost<const COLS: usize>(
@@ -944,135 +786,6 @@ fn calc_tap_cost<const COLS: usize>(
     cost
 }
 
-fn calc_mine_cost(result: &State, row: &Row) -> f32 {
-    if (row.mine_mask | row.fake_mine_mask) & result.occupied_mask != 0 {
-        MINE_WEIGHT
-    } else {
-        0.0
-    }
-}
-
-fn calc_hold_switch_cost(layout: &StageLayout, initial: &State, result: &State, row: &Row) -> f32 {
-    let mut mask = row.hold_mask & result.occupied_mask;
-    if mask == 0 {
-        return 0.0;
-    }
-    let mut cost = 0.0;
-
-    while mask != 0 {
-        let c = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-
-        let foot = result.combined_columns[c];
-        let initial_foot = initial.combined_columns[c];
-        let side = foot_side(foot);
-        let switched = side != 0 && side != foot_side(initial_foot);
-
-        if switched {
-            let prev_col = initial.where_the_feet_are[foot_idx(foot)];
-            if prev_col == INVALID_COLUMN {
-                cost += HOLDSWITCH_WEIGHT;
-            } else {
-                cost += layout_hold_switch_cost(layout, c, prev_col as usize);
-            }
-        }
-    }
-    cost
-}
-
-fn calc_bracket_tap_cost(
-    initial: &State,
-    row: &Row,
-    lh: i8,
-    lt: i8,
-    rh: i8,
-    rt: i8,
-    elapsed: f32,
-) -> f32 {
-    if row.hold_mask == 0 {
-        return 0.0;
-    }
-    let mut cost = 0.0;
-
-    let check_pair = |heel: i8, toe: i8, pair: &FootPair| -> f32 {
-        if heel == INVALID_COLUMN || toe == INVALID_COLUMN {
-            return 0.0;
-        }
-        let jack_penalty = if foot_moved(initial, pair) {
-            1.0 / elapsed
-        } else {
-            1.0
-        };
-        let hm = (row.hold_mask & (1u8 << heel as usize)) != 0;
-        let tm = (row.hold_mask & (1u8 << toe as usize)) != 0;
-        if (hm && !tm) || (tm && !hm) {
-            BRACKETTAP_WEIGHT * jack_penalty
-        } else {
-            0.0
-        }
-    };
-
-    cost += check_pair(lh, lt, &LEFT_PAIR);
-    cost += check_pair(rh, rt, &RIGHT_PAIR);
-    cost
-}
-
-#[allow(clippy::fn_params_excessive_bools)] // Hot flags stay in registers.
-fn calc_bracket_jack_cost(
-    result: &State,
-    moved_left: bool,
-    moved_right: bool,
-    jacked_left: bool,
-    jacked_right: bool,
-    did_jump: bool,
-) -> f32 {
-    if moved_left == moved_right || result.holding_mask != 0 || did_jump {
-        return 0.0;
-    }
-
-    let mut cost = 0.0;
-    if jacked_left && (result.moved_mask & LEFT_FOOT_MASK) == LEFT_FOOT_MASK {
-        cost += BRACKETJACK_WEIGHT;
-    }
-    if jacked_right && (result.moved_mask & RIGHT_FOOT_MASK) == RIGHT_FOOT_MASK {
-        cost += BRACKETJACK_WEIGHT;
-    }
-    cost
-}
-
-#[allow(clippy::fn_params_excessive_bools)] // Hot flags stay in registers.
-fn calc_doublestep_cost(
-    moved_left: bool,
-    moved_right: bool,
-    jacked_left: bool,
-    jacked_right: bool,
-    did_jump: bool,
-    result_holding: bool,
-    left_moved_not_holding: bool,
-    right_moved_not_holding: bool,
-    prev_row_has_live_hold: bool,
-) -> f32 {
-    if moved_left == moved_right || did_jump || result_holding {
-        return 0.0;
-    }
-
-    let did_double_step = (moved_left && !jacked_left && left_moved_not_holding)
-        || (moved_right && !jacked_right && right_moved_not_holding);
-    if did_double_step && !prev_row_has_live_hold {
-        DOUBLESTEP_WEIGHT
-    } else {
-        0.0
-    }
-}
-
-fn calc_slow_bracket_cost(row: &Row, moved_left: bool, moved_right: bool, elapsed: f32) -> f32 {
-    if elapsed > SLOW_BRACKET_THRESHOLD && moved_left != moved_right && row.note_count >= 2 {
-        (elapsed - SLOW_BRACKET_THRESHOLD) * SLOW_BRACKET_WEIGHT
-    } else {
-        0.0
-    }
-}
-
 fn calc_twisted_foot_cost(layout: &StageLayout, hit: [i8; NUM_FEET]) -> f32 {
     let lh = hit[1];
     let lt = hit[2];
@@ -1115,14 +828,6 @@ fn calc_facing_cost(layout: &StageLayout, result: &State) -> f32 {
     heel_facing + toe_facing + left_facing + right_facing
 }
 
-fn calc_spin_cost(layout: &StageLayout, initial: &State, result: &State) -> f32 {
-    if spin_class(layout, initial, false) + spin_class(layout, result, true) == 3 {
-        SPIN_WEIGHT
-    } else {
-        0.0
-    }
-}
-
 fn spin_class(layout: &StageLayout, state: &State, toe_fallback: bool) -> u8 {
     let get = |f: Foot| state.where_the_feet_are[foot_idx(f)];
     let (lh, mut lt) = (get(Foot::LeftHeel), get(Foot::LeftToe));
@@ -1148,109 +853,6 @@ fn spin_class(layout: &StageLayout, state: &State, toe_fallback: bool) -> u8 {
     }
 }
 
-fn calc_footswitch_cost(
-    initial: &State,
-    placement: &FootPlacement,
-    active_mask: u8,
-    elapsed: f32,
-) -> f32 {
-    let time_scaled = elapsed - SLOW_FOOTSWITCH_THRESHOLD;
-    let mut mask = active_mask;
-    while mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let res = placement[i];
-        let init = initial.combined_columns[i];
-        if init == Foot::None || res == Foot::None {
-            continue;
-        }
-        if init != res && init != OTHER_PART_OF_FOOT[foot_idx(res)] {
-            return (time_scaled / (SLOW_FOOTSWITCH_THRESHOLD + time_scaled)) * FOOTSWITCH_WEIGHT;
-        }
-    }
-    0.0
-}
-
-fn calc_sideswitch_cost(
-    initial: &State,
-    result: &State,
-    placement: &FootPlacement,
-    side_mask: u8,
-) -> f32 {
-    let mut mask = side_mask;
-    let mut count = 0u32;
-    while mask != 0 {
-        let c = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        if initial.combined_columns[c] != placement[c]
-            && placement[c] != Foot::None
-            && initial.combined_columns[c] != Foot::None
-            && (result.moved_mask & FOOT_MASKS[foot_idx(initial.combined_columns[c])]) == 0
-        {
-            count += 1;
-        }
-    }
-    count as f32 * SIDESWITCH_WEIGHT
-}
-
-const fn calc_missed_footswitch_cost(row: &Row, jacked_left: bool, jacked_right: bool) -> f32 {
-    if (jacked_left || jacked_right) && (row.mine_mask != 0 || row.fake_mine_mask != 0) {
-        MISSED_FOOTSWITCH_WEIGHT
-    } else {
-        0.0
-    }
-}
-
-#[allow(clippy::fn_params_excessive_bools)] // Hot flags stay in registers.
-fn calc_jack_cost(
-    moved_left: bool,
-    moved_right: bool,
-    jacked_left: bool,
-    jacked_right: bool,
-    elapsed: f32,
-) -> f32 {
-    if elapsed < JACK_THRESHOLD && moved_left != moved_right && (jacked_left || jacked_right) {
-        let ts = JACK_THRESHOLD - elapsed;
-        if ts > 0.0 {
-            return (1.0 / ts - 1.0 / JACK_THRESHOLD) * JACK_WEIGHT;
-        }
-    }
-    0.0
-}
-
-fn calc_big_movements_cost(
-    layout: &StageLayout,
-    initial: &State,
-    result: &State,
-    hit: [i8; NUM_FEET],
-    elapsed: f32,
-) -> f32 {
-    let mut cost = 0.0;
-    let mut moved_feet = result.moved_mask & (LEFT_FOOT_MASK | RIGHT_FOOT_MASK);
-    while moved_feet != 0 {
-        let fi = moved_feet.trailing_zeros() as usize + 1;
-        moved_feet &= moved_feet - 1;
-
-        let init_pos = initial.where_the_feet_are[fi];
-        if init_pos == INVALID_COLUMN {
-            continue;
-        }
-
-        let res_pos = hit[fi];
-        let mut d = layout_movement_cost(layout, init_pos as usize, res_pos as usize) / elapsed;
-
-        let other_pos = hit[OTHER_FOOT_IDXS[fi]];
-        if other_pos != INVALID_COLUMN {
-            if other_pos == init_pos {
-                continue;
-            }
-            d *= 0.2;
-        }
-        cost += d;
-    }
-    cost
-}
-
 #[inline(always)]
 fn row_has_live_hold(row: &Row) -> bool {
     row.has_live_hold
@@ -1260,27 +862,32 @@ fn row_has_live_hold(row: &Row) -> bool {
 
 struct StepParityGenerator {
     layout: &'static StageLayout,
-    perm_table: &'static PermTable,
+    placements: &'static row_step::PlacementTable,
     facing_cost4: Option<&'static [f32; SINGLE_STATE_COUNT]>,
     spin_class4: Option<&'static [u8; SINGLE_STATE_COUNT]>,
+    tap_edges: &'static [tap_list::TapEdges],
+    tap_table: Option<&'static tap_run::TapTable>,
     column_count: usize,
+    // Backtracking leaves the chosen state of each row in the last `rows.len()`
+    // words, for doubles too. See `chosen_keys`.
     single_nodes: Vec<SingleParityNode>,
     double_nodes: Vec<StepParityNode>,
     rows: Vec<Row>,
-    // Chosen packed state per row; decoded only at the columns classification reads.
-    result_keys: Vec<u32>,
     prev_links: Vec<LayerLink>,
     next_links: Vec<LayerLink>,
     state_map: RowStateMap,
-    single_node_density: usize,
     // Row-build state shared by every row instead of 32 endpoint bytes per row.
     active_hold_ends: [f32; MAX_COLUMNS],
+    // Upper bound of `active_hold_ends`, so rows past every hold skip the scan.
+    last_hold_end: f32,
 }
 
 fn parity_gen(cache: &'static LayoutCache, reserve_single: bool) -> StepParityGenerator {
     let column_count = layout_cols(&cache.layout);
     let facing_cost4 = (column_count == 4).then(|| facing_cost4(&cache.layout));
     let spin_class4 = (column_count == 4).then(|| spin_class4(&cache.layout));
+    let tap_table =
+        (column_count == 4).then(|| tap_run::tap_table(&cache.layout, &cache.tap_edges));
     let single_cap = if reserve_single && column_count == 4 {
         SINGLE_WORK_CAP
     } else {
@@ -1289,13 +896,14 @@ fn parity_gen(cache: &'static LayoutCache, reserve_single: bool) -> StepParityGe
     StepParityGenerator {
         column_count,
         layout: &cache.layout,
-        perm_table: &cache.perm_table,
+        placements: &cache.placements,
         facing_cost4,
         spin_class4,
+        tap_edges: &cache.tap_edges,
+        tap_table,
         single_nodes: Vec::new(),
         double_nodes: Vec::new(),
         rows: Vec::new(),
-        result_keys: Vec::new(),
         prev_links: Vec::with_capacity(single_cap),
         next_links: Vec::with_capacity(single_cap),
         state_map: if single_cap == 0 {
@@ -1303,8 +911,8 @@ fn parity_gen(cache: &'static LayoutCache, reserve_single: bool) -> StepParityGe
         } else {
             row_map_with_capacity(single_cap)
         },
-        single_node_density: 0,
         active_hold_ends: [HOLD_END_NONE; MAX_COLUMNS],
+        last_hold_end: HOLD_END_NONE,
     }
 }
 
@@ -1314,8 +922,8 @@ fn parity_reset(g: &mut StepParityGenerator, cols: usize) {
     g.single_nodes.clear();
     g.double_nodes.clear();
     g.rows.clear();
-    g.result_keys.clear();
     g.active_hold_ends.fill(HOLD_END_NONE);
+    g.last_hold_end = HOLD_END_NONE;
 }
 
 #[inline(always)]
@@ -1350,24 +958,18 @@ fn parity_analyze(
 }
 
 fn parity_reserve(g: &mut StepParityGenerator) {
-    let node_floor = g.rows.len().saturating_add(1);
+    // The arenas are empty here, so replacing one skips copying old nodes.
     if g.column_count == 4 {
-        let target = g
-            .rows
-            .len()
-            .saturating_mul(g.single_node_density)
-            .min(SINGLE_NODE_WARM_MAX)
-            .max(node_floor);
-        if target > g.single_nodes.capacity() && g.single_node_density != 0 {
-            g.single_nodes = Vec::new();
-            g.single_nodes.reserve_exact(target);
-        } else {
-            g.single_nodes.reserve(node_floor);
+        let nodes = tap_run::estimate_nodes(&g.rows);
+        if nodes > g.single_nodes.capacity() {
+            g.single_nodes = Vec::with_capacity(nodes);
         }
     } else {
-        g.double_nodes.reserve(node_floor);
+        let nodes = 1 + g.rows.len().saturating_mul(tap_list::TAP_SLOTS);
+        if nodes > g.double_nodes.capacity() {
+            g.double_nodes = Vec::with_capacity(nodes);
+        }
     }
-    g.result_keys.reserve(g.rows.len());
 }
 
 fn parity_create_rows(g: &mut StepParityGenerator, notes: Vec<IntermediateNoteData>) {
@@ -1439,6 +1041,7 @@ fn parity_create_rows(g: &mut StepParityGenerator, notes: Vec<IntermediateNoteDa
         row_counter_add_note(&mut counter, col, note.note_type != TapNoteType::Lift);
         if is_hold {
             counter.hold_ends[col] = note.beat + note.hold_length;
+            counter.has_hold_ends = true;
         }
     }
     parity_flush_row(g, &counter);
@@ -1629,6 +1232,7 @@ fn parity_push_note(
     row_counter_add_note(counter, col, counts_for_placement);
     if hold_end != HOLD_END_NONE {
         counter.hold_ends[col] = hold_end;
+        counter.has_hold_ends = true;
     }
 }
 
@@ -1867,7 +1471,8 @@ fn parity_analyze_sparse<const LANES: usize>(
     has_holds: bool,
 ) -> bool {
     parity_reset(g, cols);
-    g.rows.reserve(rows.len());
+    let filled = rows.iter().filter(|row| **row != [b'0'; LANES]).count();
+    g.rows.reserve(filled);
     parity_create_rows_sparse(g, hold_heads, rows, row_to_beat, timing, cols, has_holds);
     parity_reserve(g);
     parity_finish(g)
@@ -1891,6 +1496,9 @@ fn parity_build_row(g: &mut StepParityGenerator, counter: &RowCounter) -> Row {
     row.mine_mask = counter.next_mine_mask;
     row.mine_i32_mask = counter.next_mine_i32_mask;
     row.fake_mine_mask = counter.next_fake_mine_mask;
+    if !counter.has_hold_ends && g.last_hold_end < row.beat {
+        return row;
+    }
 
     for c in 0..g.column_count.min(MAX_COLUMNS) {
         let previous_end = g.active_hold_ends[c];
@@ -1901,6 +1509,7 @@ fn parity_build_row(g: &mut StepParityGenerator, counter: &RowCounter) -> Row {
         }
         if next_end >= 0.0 {
             g.active_hold_ends[c] = next_end;
+            g.last_hold_end = g.last_hold_end.max(next_end);
         }
     }
     row
@@ -1942,11 +1551,6 @@ fn parity_state_key<const COLS: usize>(g: &StepParityGenerator, id: usize) -> u3
 }
 
 #[inline(always)]
-fn parity_decode_state<const COLS: usize>(_g: &StepParityGenerator, key: u32) -> State {
-    state_from_key::<COLS>(key)
-}
-
-#[inline(always)]
 fn parity_set_pred<const COLS: usize>(g: &mut StepParityGenerator, id: usize, pred: u32) {
     if COLS == 4 {
         debug_assert!(id > pred as usize);
@@ -1956,17 +1560,6 @@ fn parity_set_pred<const COLS: usize>(g: &mut StepParityGenerator, id: usize, pr
             (g.single_nodes[id] & SINGLE_STATE_MASK) | (delta as u32) << SINGLE_PRED_SHIFT;
     } else {
         g.double_nodes[id].pred = pred;
-    }
-}
-
-fn parity_perms_for_row(g: &mut StepParityGenerator, row_idx: usize) -> &'static [FootPlacement] {
-    let row = &g.rows[row_idx];
-    let union = g.perm_table.get(row.note_mask | row.hold_mask);
-    if union.is_empty() {
-        let note = g.perm_table.get(row.note_mask);
-        if note.is_empty() { &NO_PERMS } else { note }
-    } else {
-        union
     }
 }
 
@@ -2061,174 +1654,17 @@ fn parity_tap_row4(
     }
 }
 
-// Dance-double taps keep their complete map/prune/update loop separate so
-// jump and hold rows carry none of the specialized cost path in their icache.
-fn parity_tap_row8(
-    g: &mut StepParityGenerator,
-    perms: &[FootPlacement],
-    prev_start: usize,
-    start_id: usize,
-    next_start: usize,
-    tap_col: usize,
-    side_hit: bool,
-    elapsed: f32,
-    prev_row_has_live_hold: bool,
-    costs_nonnegative: bool,
-) {
-    let cost_ctx = tap_cost_ctx::<MAX_COLUMNS>(g.layout, tap_col, elapsed);
-    for j in 0..g.prev_links.len() {
-        let init_id = prev_start + j;
-        let init_key = if init_id == start_id {
-            0
-        } else {
-            parity_state_key::<8>(g, init_id)
-        };
-        let initial = if init_id == start_id {
-            state_new()
-        } else {
-            parity_decode_state::<8>(g, init_key)
-        };
-        let init_cost = g.prev_links[j].cost;
-        let left_moved = foot_moved_not_holding(&initial, &LEFT_PAIR);
-        let right_moved = foot_moved_not_holding(&initial, &RIGHT_PAIR);
-
-        for perm in perms {
-            let moved_foot = if tap_col < MAX_COLUMNS {
-                perm[tap_col]
-            } else {
-                Foot::None
-            };
-            let (_, key) = parity_result_tap_key8(&initial, init_key, moved_foot, tap_col);
-            let cost_idx = match row_map_probe::<8, true>(&g.state_map, key) {
-                RowMapProbe::Found(index) => index,
-                RowMapProbe::Vacant(slot) => {
-                    let id = parity_add_node::<8>(g, key);
-                    let index = g.next_links.len();
-                    debug_assert_eq!(id, next_start + index);
-                    g.next_links.push(LayerLink { cost: f32::MAX });
-                    row_map_insert_at::<8, true>(&mut g.state_map, slot, key, index);
-                    index
-                }
-            };
-            let best_cost = g.next_links[cost_idx].cost;
-            if costs_nonnegative && init_cost >= best_cost {
-                continue;
-            }
-            let result = state_from_key::<8>(key);
-            let initial_hit = if moved_foot == Foot::None {
-                Foot::None
-            } else {
-                initial.combined_columns[tap_col]
-            };
-            let initial_col = if moved_foot == Foot::None {
-                INVALID_COLUMN
-            } else {
-                initial.where_the_feet_are[foot_idx(moved_foot)]
-            };
-            let action_cost = calc_tap_cost(
-                initial_hit,
-                initial_col,
-                moved_foot,
-                side_hit,
-                left_moved,
-                right_moved,
-                prev_row_has_live_hold,
-                calc_facing_cost(g.layout, &result),
-                calc_spin_cost(g.layout, &initial, &result),
-                &cost_ctx,
-            );
-            let cost = init_cost + action_cost;
-            if cost < best_cost {
-                g.next_links[cost_idx].cost = cost;
-                parity_set_pred::<8>(g, next_start + cost_idx, init_id as u32);
-            }
-        }
-    }
-}
-
-// Multi-panel dance-single rows use the general cost model, but need none of
-// the double/hold/mine dispatch carried by the fallback DP loop. Keeping the
-// complete state loop here lets LLVM optimize that row class as one unit.
-fn parity_jump_row4(
-    g: &mut StepParityGenerator,
-    perms: &[FootPlacement],
-    prev_start: usize,
-    start_id: usize,
-    next_start: usize,
-    row: &Row,
-    row_ctx: RowCostCtx,
-    elapsed: f32,
-    prev_row_has_live_hold: bool,
-    costs_nonnegative: bool,
-    facing_cost4: &[f32],
-    spin_class4: &[u8],
-) {
-    for j in 0..g.prev_links.len() {
-        let init_id = prev_start + j;
-        let init_key = if init_id == start_id {
-            0
-        } else {
-            parity_state_key::<4>(g, init_id)
-        };
-        let init_state = if init_id == start_id {
-            state_new()
-        } else {
-            state_from_key::<4>(init_key)
-        };
-        let init_cost = g.prev_links[j].cost;
-        let left_moved = foot_moved_not_holding(&init_state, &LEFT_PAIR);
-        let right_moved = foot_moved_not_holding(&init_state, &RIGHT_PAIR);
-
-        for perm in perms {
-            let (hit, key) = parity_result_key4::<false>(&init_state, perm, 0, row_ctx.active_mask);
-            let cost_idx = match row_map_probe::<4, true>(&g.state_map, key) {
-                RowMapProbe::Found(index) => index,
-                RowMapProbe::Vacant(slot) => {
-                    let id = parity_add_node::<4>(g, key);
-                    let index = g.next_links.len();
-                    debug_assert_eq!(id, next_start + index);
-                    g.next_links.push(LayerLink { cost: f32::MAX });
-                    row_map_insert_at::<4, true>(&mut g.state_map, slot, key, index);
-                    index
-                }
-            };
-            let best_cost = g.next_links[cost_idx].cost;
-            if costs_nonnegative && init_cost >= best_cost {
-                continue;
-            }
-            let result = state_from_key::<4>(key);
-            let cost = init_cost
-                + calc_action_cost::<true>(
-                    g.layout,
-                    &init_state,
-                    &result,
-                    perm,
-                    hit,
-                    row,
-                    row_ctx,
-                    elapsed,
-                    left_moved,
-                    right_moved,
-                    prev_row_has_live_hold,
-                    facing_cost4[key as usize & (SINGLE_STATE_COUNT - 1)],
-                    cached_spin_cost4::<false>(spin_class4, init_key, key),
-                );
-            if cost < best_cost {
-                g.next_links[cost_idx].cost = cost;
-                parity_set_pred::<4>(g, next_start + cost_idx, init_id as u32);
-            }
-        }
-    }
+// Bounds the distinct dance-single states after a row. Each placement fixes the
+// active columns, and a held foot differs only in whether it had to move there.
+const fn single_layer_bound(active_mask: u8, hold_mask: u8, perm_count: usize) -> usize {
+    let open = SINGLE_COLS - (active_mask & 0x0f).count_ones() as usize;
+    (perm_count * OPEN_COLUMN_STATES[open]) << (hold_mask & 0x0f).count_ones()
 }
 
 // Dynamic-programming transitions stay together to preserve the allocation-free
 // row loop and make state updates auditable.
 #[allow(clippy::too_many_lines)]
 fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usize> {
-    // Sample enough layers for mixed row types, then size the arena once from
-    // the file's observed state density instead of repeatedly doubling it.
-    const RESERVE_SAMPLE_ROWS: usize = 64;
-
     debug_assert_eq!(g.column_count, COLS);
     let facing_cost4 = g.facing_cost4.map_or(&[][..], |costs| &costs[..]);
     let spin_class4 = g.spin_class4.map_or(&[][..], |classes| &classes[..]);
@@ -2239,8 +1675,27 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
     g.next_links.clear();
 
     let mut prev_second = g.rows.first().map_or(-1.0, |r| r.second - 1.0);
+    let mut after_tap = false;
+    let mut i = 0;
 
-    for i in 0..g.rows.len() {
+    while i < g.rows.len() {
+        if std::mem::take(&mut after_tap)
+            && let Some((next, start, shape)) = tap_list::solve_taps::<COLS>(g, i, prev_start)
+        {
+            let mut solved = next;
+            prev_start = start;
+            if let (Some(table), Some(shape)) = (g.tap_table, shape) {
+                solved = tap_run::solve_tap_run(g, table, shape, next);
+                if solved > next {
+                    prev_start = g.single_nodes.len() - tap_run::TAP_LAYER;
+                }
+            }
+            if solved > i {
+                i = solved;
+                prev_second = g.rows[i - 1].second;
+                continue;
+            }
+        }
         let row_second = g.rows[i].second;
         let hold_mask = g.rows[i].hold_mask;
         let elapsed = row_second - prev_second;
@@ -2250,29 +1705,16 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
 
         let row = g.rows[i];
         let row_ctx = row_cost_ctx(&row, g.layout);
-        let layout = g.layout;
         let active_mask = row_ctx.active_mask;
-        let tap_col = active_mask.trailing_zeros() as usize;
-        let side_hit = row_ctx.side_mask != 0;
-        let simple_tap = row_ctx.mine_mask == 0
+        let direct_tap = COLS == 4
+            && row_ctx.mine_mask == 0
             && !row_ctx.has_hold
             && !row_ctx.multi_active
             && row.note_count < 2;
-        let direct_tap = COLS == 4 && simple_tap;
-        let direct_double_tap = COLS == 8 && simple_tap;
-        let perms = if direct_tap {
-            &[][..]
-        } else {
-            parity_perms_for_row(g, i)
-        };
-        let perm_count = if direct_tap {
-            [IDLE_FEET.len(), TAP_FEET.len()][usize::from(active_mask != 0)]
-        } else {
-            perms.len()
-        };
-        let estimate = g.prev_links.len().saturating_mul(perm_count);
+        let placements = g.placements.for_row(&row);
+        let estimate = g.prev_links.len().saturating_mul(placements.len());
         let layer_estimate = if COLS == 4 {
-            estimate.min(SINGLE_LAYER_MAX)
+            estimate.min(single_layer_bound(active_mask, hold_mask, placements.len()))
         } else {
             estimate
         };
@@ -2281,42 +1723,14 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
         row_map_reset::<COLS, true>(&mut g.state_map, layer_estimate);
         g.next_links.reserve(layer_estimate);
 
-        if COLS == 4 && simple_tap {
+        if direct_tap {
             parity_tap_row4(
                 g,
                 prev_start,
                 start_id,
                 next_start,
-                tap_col,
-                side_hit,
-                elapsed,
-                prev_row_has_live_hold,
-                costs_nonnegative,
-                facing_cost4,
-                spin_class4,
-            );
-        } else if direct_double_tap {
-            parity_tap_row8(
-                g,
-                perms,
-                prev_start,
-                start_id,
-                next_start,
-                tap_col,
-                side_hit,
-                elapsed,
-                prev_row_has_live_hold,
-                costs_nonnegative,
-            );
-        } else if COLS == 4 && row_ctx.mine_mask == 0 && !row_ctx.has_hold && row_ctx.multi_active {
-            parity_jump_row4(
-                g,
-                perms,
-                prev_start,
-                start_id,
-                next_start,
-                &row,
-                row_ctx,
+                active_mask.trailing_zeros() as usize,
+                row_ctx.side_mask != 0,
                 elapsed,
                 prev_row_has_live_hold,
                 costs_nonnegative,
@@ -2324,321 +1738,42 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
                 spin_class4,
             );
         } else {
-            for j in 0..g.prev_links.len() {
-                let init_id = prev_start + j;
-                // ITGmania zero-initializes the synthetic starting state's foot
-                // positions. A legitimate solved state may also have key zero, so
-                // the node identity—not the key—must distinguish the two.
-                let init_key = if init_id == start_id {
-                    0
-                } else {
-                    parity_state_key::<COLS>(g, init_id)
-                };
-                let init_state = if init_id == start_id {
-                    state_new()
-                } else {
-                    parity_decode_state::<COLS>(g, init_key)
-                };
-                let init_cost = g.prev_links[j].cost;
-                let left_moved_not_holding = foot_moved_not_holding(&init_state, &LEFT_PAIR);
-                let right_moved_not_holding = foot_moved_not_holding(&init_state, &RIGHT_PAIR);
-                for perm in perms {
-                    let (hit, key) = if COLS == 4 {
-                        let (hit, key) = if hold_mask == 0 {
-                            parity_result_key4::<false>(&init_state, perm, 0, active_mask)
-                        } else {
-                            parity_result_key4::<true>(&init_state, perm, hold_mask, active_mask)
-                        };
-                        (hit, key)
-                    } else if hold_mask == 0 {
-                        let (hit, key) = if simple_tap {
-                            let foot = if tap_col < MAX_COLUMNS {
-                                perm[tap_col]
-                            } else {
-                                Foot::None
-                            };
-                            parity_result_tap_key8(&init_state, init_key, foot, tap_col)
-                        } else {
-                            parity_result_key8_no_holds(&init_state, init_key, perm, active_mask)
-                        };
-                        (hit, key)
-                    } else {
-                        let (hit, key) = parity_result_key8_with_holds(
-                            &init_state,
-                            perm,
-                            hold_mask,
-                            active_mask,
-                        );
-                        (hit, key)
-                    };
-                    let cost_idx = match row_map_probe::<COLS, true>(&g.state_map, key) {
-                        RowMapProbe::Found(index) => index,
-                        RowMapProbe::Vacant(slot) => {
-                            let id = parity_add_node::<COLS>(g, key);
-                            let index = g.next_links.len();
-                            debug_assert_eq!(id, next_start + index);
-                            g.next_links.push(LayerLink { cost: f32::MAX });
-                            row_map_insert_at::<COLS, true>(&mut g.state_map, slot, key, index);
-                            index
-                        }
-                    };
-                    let calc_cost = || {
-                        let action_cost = if COLS == 4 {
-                            let result = state_from_key::<4>(key);
-                            calc_action_cost::<true>(
-                                layout,
-                                &init_state,
-                                &result,
-                                perm,
-                                hit,
-                                &row,
-                                row_ctx,
-                                elapsed,
-                                left_moved_not_holding,
-                                right_moved_not_holding,
-                                prev_row_has_live_hold,
-                                facing_cost4[key as usize & (SINGLE_STATE_COUNT - 1)],
-                                cached_spin_cost4::<false>(spin_class4, init_key, key),
-                            )
-                        } else {
-                            let result = state_from_key::<COLS>(key);
-                            calc_action_cost::<false>(
-                                layout,
-                                &init_state,
-                                &result,
-                                perm,
-                                hit,
-                                &row,
-                                row_ctx,
-                                elapsed,
-                                left_moved_not_holding,
-                                right_moved_not_holding,
-                                prev_row_has_live_hold,
-                                0.0,
-                                0.0,
-                            )
-                        };
-                        init_cost + action_cost
-                    };
-                    // Keep the dense single update monomorphic so it carries no
-                    // double-node predecessor path through the hot loop.
-                    if COLS == 4 {
-                        let best_cost = g.next_links[cost_idx].cost;
-                        // With nonnegative elapsed time, action costs cannot lower the path cost.
-                        if costs_nonnegative && init_cost >= best_cost {
-                            continue;
-                        }
-                        let nc = calc_cost();
-                        if nc < best_cost {
-                            g.next_links[cost_idx].cost = nc;
-                            parity_set_pred::<4>(g, next_start + cost_idx, init_id as u32);
-                        }
-                        continue;
-                    }
-
-                    let best_cost = g.next_links[cost_idx].cost;
-                    if costs_nonnegative && init_cost >= best_cost {
-                        continue;
-                    }
-                    let nc = calc_cost();
-                    if nc < best_cost {
-                        g.next_links[cost_idx].cost = nc;
-                        parity_set_pred::<COLS>(g, next_start + cost_idx, init_id as u32);
-                    }
-                }
-            }
+            let solve = if tap_list::is_plain_tap(&row) {
+                row_step::solve_row::<COLS, true>
+            } else {
+                row_step::solve_row::<COLS, false>
+            };
+            solve(
+                g,
+                placements,
+                prev_start,
+                start_id,
+                next_start,
+                &row,
+                row_ctx,
+                elapsed,
+                prev_row_has_live_hold,
+            );
         }
 
         if COLS == 4 {
             assert!(
-                g.prev_links.len() + g.next_links.len() <= SINGLE_PRED_MASK as usize,
+                g.prev_links.len() + g.next_links.len() < tap_run::RUN_EXIT as usize,
                 "single-panel layer pair exceeded packed predecessor domain"
             );
             debug_assert_eq!(parity_node_len::<COLS>(g) - next_start, g.next_links.len());
         }
         prev_start = next_start;
         std::mem::swap(&mut g.prev_links, &mut g.next_links);
-
-        if i + 1 == RESERVE_SAMPLE_ROWS && g.rows.len() > RESERVE_SAMPLE_ROWS {
-            let node_len = parity_node_len::<COLS>(g);
-            let states_per_row = node_len.div_ceil(RESERVE_SAMPLE_ROWS);
-            let expected = states_per_row.saturating_mul(g.rows.len());
-            let additional = expected.saturating_sub(node_len);
-            if COLS == 4 {
-                g.single_nodes.reserve(additional);
-            } else {
-                g.double_nodes.reserve(additional);
-            }
-        }
+        i += 1;
+        after_tap = tap_list::is_plain_tap(&row);
     }
 
-    let best = g
-        .prev_links
+    g.prev_links
         .iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| a.cost.total_cmp(&b.cost))
-        .map(|(index, _)| prev_start + index);
-    if COLS == 4 && !g.rows.is_empty() {
-        let density = g
-            .single_nodes
-            .len()
-            .div_ceil(g.rows.len())
-            .saturating_add(1);
-        g.single_node_density = g
-            .single_node_density
-            .max(density.min(SINGLE_NODE_DENSITY_MAX));
-    }
-    best
-}
-#[inline(always)]
-fn parity_result_key8_no_holds(
-    initial: &State,
-    initial_key: u32,
-    cols: &FootPlacement,
-    active_mask: u8,
-) -> ([i8; NUM_FEET], u32) {
-    let mut hit = [INVALID_COLUMN; NUM_FEET];
-    let mut moved_mask = 0u8;
-    let mut mask = active_mask;
-    while mask != 0 {
-        let column = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let foot = cols[column];
-        if foot != Foot::None {
-            let fi = foot_idx(foot);
-            hit[fi] = column as i8;
-            moved_mask |= FOOT_MASKS[fi];
-        }
-    }
-
-    let mut combined = initial_key & 0x00ff_ffff;
-    for (fi, &column) in initial.where_the_feet_are.iter().enumerate().skip(1) {
-        let moved = match fi {
-            1 | 3 => moved_mask & FOOT_MASKS[fi] != 0,
-            2 => moved_mask & LEFT_FOOT_MASK != 0,
-            4 => moved_mask & RIGHT_FOOT_MASK != 0,
-            _ => false,
-        };
-        if moved && column != INVALID_COLUMN {
-            combined &= !(0b111 << (column as usize * 3));
-        }
-    }
-    for (fi, &column) in hit.iter().enumerate().skip(1) {
-        if column != INVALID_COLUMN {
-            let shift = column as usize * 3;
-            combined = (combined & !(0b111 << shift)) | (fi as u32) << shift;
-        }
-    }
-
-    (hit, combined | u32::from(moved_mask) << 24)
-}
-
-#[inline(always)]
-fn parity_result_tap_key8(
-    initial: &State,
-    initial_key: u32,
-    foot: Foot,
-    tap_col: usize,
-) -> ([i8; NUM_FEET], u32) {
-    let mut hit = [INVALID_COLUMN; NUM_FEET];
-    let mut combined = initial_key & 0x00ff_ffff;
-    if foot == Foot::None || tap_col >= MAX_COLUMNS {
-        return (hit, combined);
-    }
-
-    let fi = foot_idx(foot);
-    let clear_col = |key: &mut u32, column: i8| {
-        if column != INVALID_COLUMN {
-            *key &= !(0b111 << (column as usize * 3));
-        }
-    };
-    clear_col(&mut combined, initial.where_the_feet_are[fi]);
-    if matches!(foot, Foot::LeftHeel | Foot::RightHeel) {
-        clear_col(&mut combined, initial.where_the_feet_are[fi + 1]);
-    }
-
-    let shift = tap_col * 3;
-    combined = (combined & !(0b111 << shift)) | (foot as u32) << shift;
-    hit[fi] = tap_col as i8;
-    (hit, combined | u32::from(FOOT_MASKS[fi]) << 24)
-}
-
-#[inline(always)]
-fn parity_result_key8_with_holds(
-    initial: &State,
-    cols: &FootPlacement,
-    hold_mask: u8,
-    active_mask: u8,
-) -> ([i8; NUM_FEET], u32) {
-    let mut hit = [INVALID_COLUMN; NUM_FEET];
-    let (mut moved_mask, mut holding_mask) = (0u8, 0u8);
-    let mut mask = active_mask;
-    while mask != 0 {
-        let column = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let foot = cols[column];
-        if foot == Foot::None {
-            continue;
-        }
-        let fi = foot_idx(foot);
-        hit[fi] = column as i8;
-        let foot_mask = FOOT_MASKS[fi];
-        let held = hold_mask & (1u8 << column) != 0;
-        holding_mask |= foot_mask * u8::from(held);
-        if !held || initial.combined_columns[column] != foot {
-            moved_mask |= foot_mask;
-        }
-    }
-
-    let combined = parity_combined_key::<MAX_COLUMNS>(initial, cols, active_mask, moved_mask);
-
-    (
-        hit,
-        combined | (u32::from(moved_mask) << 24) | (u32::from(holding_mask) << 28),
-    )
-}
-
-// Bit `foot` is set when an unplaced foot keeps its column for a moved mask:
-// a heel stays unless it moved; a toe stays unless its foot moved.
-const KEPT_FEET: [u8; 16] = {
-    let mut table = [0u8; 16];
-    let mut moved = 0;
-    while moved < 16 {
-        let kept = [
-            false,
-            moved & FOOT_MASKS[1] as usize == 0,
-            moved & LEFT_FOOT_MASK as usize == 0,
-            moved & FOOT_MASKS[3] as usize == 0,
-            moved & RIGHT_FOOT_MASK as usize == 0,
-        ];
-        let mut foot = 0;
-        while foot < NUM_FEET {
-            table[moved] |= (kept[foot] as u8) << foot;
-            foot += 1;
-        }
-        moved += 1;
-    }
-    table
-};
-
-// Packs each column's placed foot, or the previous foot that stays there.
-#[inline(always)]
-fn parity_combined_key<const COLS: usize>(
-    initial: &State,
-    cols: &FootPlacement,
-    placed_mask: u8,
-    moved_mask: u8,
-) -> u32 {
-    let kept = KEPT_FEET[usize::from(moved_mask & 0x0f)];
-    let mut combined = 0u32;
-    for (i, &placed) in cols.iter().enumerate().take(COLS) {
-        let previous = initial.combined_columns[i] as u8;
-        let stays = previous * ((kept >> previous) & 1);
-        let placed = placed as u8 * ((placed_mask >> i) & 1);
-        let foot = if placed == 0 { stays } else { placed };
-        combined |= u32::from(foot) << (i * 3);
-    }
-    combined
+        .map(|(index, _)| prev_start + index)
 }
 
 #[inline(always)]
@@ -2654,51 +1789,23 @@ fn parity_result_tap_key4(initial_key: u32, foot: Foot, hit_col: usize) -> u32 {
     combined | (u32::from(moved_mask) << 24)
 }
 
-#[inline(always)]
-fn parity_result_key4<const HAS_HOLDS: bool>(
-    initial: &State,
-    cols: &FootPlacement,
-    hold_mask: u8,
-    active_mask: u8,
-) -> ([i8; NUM_FEET], u32) {
-    let mut hit = [INVALID_COLUMN; NUM_FEET];
-    let (mut moved_mask, mut holding_mask) = (0u8, 0u8);
-    let mut mask = active_mask & 0x0f;
-    while mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let foot = cols[i];
-        if foot == Foot::None {
+fn parity_backtrack<const COLS: usize>(g: &mut StepParityGenerator, mut cur: usize) -> bool {
+    // Every solved row left at least one word in the single arena. Counted from
+    // the end, a row's key therefore lands at or past its own layer, which has
+    // been read by then, and never on the layers still to be read.
+    let mut write = g.rows.len();
+    if COLS != 4 {
+        g.single_nodes.resize(write, 0);
+    }
+    let keys_at = g.single_nodes.len() - write;
+    while write > 0 {
+        if COLS == 4
+            && let Some(table) = g.tap_table
+            && (g.single_nodes[cur] >> SINGLE_PRED_SHIFT) & SINGLE_PRED_MASK >= tap_run::RUN_EXIT
+        {
+            (write, cur) = tap_run::backtrack_run(g, table, keys_at, cur, write);
             continue;
         }
-        let fi = foot_idx(foot);
-        hit[fi] = i as i8;
-        let foot_mask = FOOT_MASKS[fi];
-        let held = HAS_HOLDS && hold_mask & (1u8 << i) != 0;
-        holding_mask |= foot_mask * u8::from(held);
-        if !held || initial.combined_columns[i] != foot {
-            moved_mask |= foot_mask;
-        }
-    }
-
-    let combined = parity_combined_key::<SINGLE_COLS>(initial, cols, u8::MAX, moved_mask);
-
-    (
-        hit,
-        combined | (u32::from(moved_mask) << 24) | (u32::from(holding_mask) << 28),
-    )
-}
-
-fn parity_backtrack<const COLS: usize>(g: &mut StepParityGenerator, mut cur: usize) -> bool {
-    let rows = g.rows.len();
-    if g.result_keys.len() < rows {
-        g.result_keys.resize(rows, 0);
-    } else {
-        g.result_keys.truncate(rows);
-    }
-
-    let mut write = rows;
-    while write > 0 {
         write -= 1;
         let (key, prev) = if COLS == 4 {
             let node = g.single_nodes[cur];
@@ -2713,9 +1820,9 @@ fn parity_backtrack<const COLS: usize>(g: &mut StepParityGenerator, mut cur: usi
             let node = &g.double_nodes[cur];
             (node.state_key, node.pred)
         };
-        g.result_keys[write] = key;
+        g.single_nodes[keys_at + write] = key;
         if prev == u32::MAX {
-            g.result_keys.clear();
+            g.single_nodes.clear();
             return false;
         }
         cur = prev as usize;
@@ -2723,9 +1830,16 @@ fn parity_backtrack<const COLS: usize>(g: &mut StepParityGenerator, mut cur: usi
 
     let ok = cur == 0;
     if !ok {
-        g.result_keys.clear();
+        g.single_nodes.clear();
     }
     ok
+}
+
+/// Packed states of a solved chart by row, or nothing if solving failed. They are
+/// decoded only at the columns classification reads.
+fn chosen_keys(g: &StepParityGenerator) -> &[u32] {
+    let start = g.single_nodes.len().checked_sub(g.rows.len());
+    start.map_or(&[], |start| &g.single_nodes[start..])
 }
 
 // --- RowCounter ---
@@ -2735,6 +1849,7 @@ struct RowCounter {
     note_mask: u8,
     tech_mask: u8,
     hold_ends: [f32; MAX_COLUMNS],
+    has_hold_ends: bool,
     mine_mask: u8,
     mine_i32_mask: u8,
     fake_mine_mask: u8,
@@ -2751,6 +1866,7 @@ const fn row_counter_new() -> RowCounter {
         note_mask: 0,
         tech_mask: 0,
         hold_ends: [HOLD_END_NONE; MAX_COLUMNS],
+        has_hold_ends: false,
         mine_mask: 0,
         mine_i32_mask: 0,
         fake_mine_mask: 0,
@@ -2771,7 +1887,10 @@ fn row_counter_reset(c: &mut RowCounter, second: f32, beat: f32) {
     c.note_count = 0;
     c.note_mask = 0;
     c.tech_mask = 0;
-    c.hold_ends.fill(HOLD_END_NONE);
+    if c.has_hold_ends {
+        c.hold_ends.fill(HOLD_END_NONE);
+        c.has_hold_ends = false;
+    }
     c.mine_mask = 0;
     c.mine_i32_mask = 0;
     c.fake_mine_mask = 0;
@@ -3303,31 +2422,24 @@ fn is_footswitch(prev: Foot, curr: Foot) -> bool {
 // Process-lifetime analysis cache, initialized through OnceLock and immutable
 // afterwards, so concurrent readers need no locks. Callers may warm it by
 // creating parity scratch at load time; a first-use miss only enumerates the
-// fixed layout in memory and performs one exact allocation (no I/O). Capacity
-// is fixed at 85 single or 517 double placements plus 256 slice descriptors per
-// layout. Checked slices are created once during warmup; reads never allocate,
-// miss, evict, or destroy entries. The OS reclaims storage at process teardown.
-// Startup work is bounded to 256 masks/517 placements; each lookup loads one
-// precomputed slice.
+// fixed layout in memory and allocates twice (no I/O). Capacity is fixed at 85
+// single or 517 double placements with a range per mask, plus one tap edge table.
+// Reads never allocate, miss, evict, or destroy entries. The OS reclaims storage
+// at process teardown.
 struct LayoutCache {
     layout: StageLayout,
-    perm_table: PermTable,
-}
-
-struct PermTable {
-    values: [&'static [FootPlacement]; 256],
-}
-
-impl PermTable {
-    #[inline(always)]
-    const fn get(&self, mask: u8) -> &[FootPlacement] {
-        self.values[mask as usize]
-    }
+    placements: row_step::PlacementTable,
+    tap_edges: Box<[tap_list::TapEdges]>,
 }
 
 fn layout_cache_new(layout: StageLayout) -> LayoutCache {
-    let perm_table = build_perm_table(&layout);
-    LayoutCache { layout, perm_table }
+    let placements = row_step::placement_table(&layout);
+    let tap_edges = tap_list::tap_edges(&layout);
+    LayoutCache {
+        layout,
+        placements,
+        tap_edges,
+    }
 }
 
 // Process-lifetime, single-panel-only table initialized with its owning layout.
@@ -3381,45 +2493,6 @@ fn cached_spin_cost4<const BRANCHLESS: bool>(
         SPIN_WEIGHT
     } else {
         0.0
-    }
-}
-
-fn build_perm_table(layout: &StageLayout) -> PermTable {
-    let col_count = layout_cols(layout);
-    let mask_count = 1usize << col_count;
-    let mut ranges = [0u32; 256];
-    let mut values = Vec::with_capacity(PERM_TOTALS[col_count]);
-
-    for (mask, range) in ranges.iter_mut().enumerate().take(mask_count) {
-        if mask.count_ones() > 4 {
-            continue;
-        }
-        let start = values.len();
-        let mut cols = [Foot::None; MAX_COLUMNS];
-        permute_row(
-            layout,
-            mask as u8,
-            &mut cols,
-            0,
-            col_count,
-            0,
-            &mut |placement| values.push(placement),
-        );
-        let len = values.len() - start;
-        debug_assert!(u16::try_from(start).is_ok() && u16::try_from(len).is_ok());
-        *range = start as u32 | ((len as u32) << 16);
-    }
-
-    assert_eq!(values.len(), PERM_TOTALS[col_count]);
-    // The two layout OnceLocks initialize this storage once per process. Their
-    // contents are never dropped; retain the same bounded allocation lifetime.
-    let values = Box::leak(values.into_boxed_slice());
-    PermTable {
-        values: ranges.map(|range| {
-            let start = (range & 0xffff) as usize;
-            let len = (range >> 16) as usize;
-            &values[start..start + len]
-        }),
     }
 }
 
@@ -3676,7 +2749,7 @@ fn analyze_notes(
     if !parity_analyze(&mut generator, notes, cols) {
         return TechCounts::default();
     }
-    calculate_tech_counts(&generator.rows, &generator.result_keys, generator.layout)
+    calculate_tech_counts(&generator.rows, chosen_keys(&generator), generator.layout)
 }
 
 fn analyze_core<F>(
@@ -3809,7 +2882,7 @@ pub fn analyze_timing_rows_known_holds<const LANES: usize>(
     }
     calculate_tech_counts(
         &scratch.generator.rows,
-        &scratch.generator.result_keys,
+        chosen_keys(&scratch.generator),
         scratch.generator.layout,
     )
 }
@@ -3889,7 +2962,7 @@ pub fn analyze_and_annotate_timing_rows_known_holds_in<const LANES: usize>(
     }
     collect_annotations_in(
         &scratch.generator.rows,
-        &scratch.generator.result_keys,
+        chosen_keys(&scratch.generator),
         scratch.generator.layout,
         out,
     )
@@ -3977,33 +3050,6 @@ mod tests {
                 assert!(rows_have_holds(&rows, 1));
                 rows[0][0] = b'0';
             }
-        }
-    }
-
-    #[test]
-    fn perm_slices_match_rows() {
-        for cache in [dance_single_cache(), dance_double_cache()] {
-            let col_count = layout_cols(&cache.layout);
-            let mut expected = Vec::with_capacity(24);
-            let mut total = 0;
-            for mask in 0u8..=255 {
-                expected.clear();
-                if usize::from(mask) < 1 << col_count {
-                    permute_row(
-                        &cache.layout,
-                        mask,
-                        &mut [Foot::None; MAX_COLUMNS],
-                        0,
-                        col_count,
-                        0,
-                        &mut |placement| expected.push(placement),
-                    );
-                }
-                let actual = cache.perm_table.get(mask);
-                assert_eq!(actual, expected, "columns={col_count}, mask={mask}");
-                total += actual.len();
-            }
-            assert_eq!(total, PERM_TOTALS[col_count]);
         }
     }
 
@@ -4193,6 +3239,32 @@ mod tests {
         let annotations =
             annotate_timing_rows_known_holds(&rows, &row_to_beat, &timing, has_holds, &mut scratch);
         (counts, annotations)
+    }
+
+    #[test]
+    fn doubles_taps_fill_every_state() {
+        // Visits every panel, so layers hold all sixteen states a tap can leave.
+        let panels = b"0312457643201346754231023547653421301457643124657423021356475341";
+        let mut data = Vec::new();
+        for (index, &panel) in panels.iter().enumerate() {
+            let mut row = *b"00000000";
+            row[usize::from(panel - b'0')] = b'1';
+            data.extend_from_slice(&row);
+            data.push(b'\n');
+            if index % 16 == 15 {
+                data.extend_from_slice(b",\n");
+            }
+        }
+        let (minimized, ..) = minimize_rows_typed::<8>(&data);
+        let counts = analyze_timing_lanes(&minimized, &basic_timing(), 8);
+        let expected = TechCounts {
+            crossovers: 19,
+            half_crossovers: 7,
+            full_crossovers: 12,
+            doublesteps: 2,
+            ..TechCounts::default()
+        };
+        assert_eq!(counts, expected);
     }
 
     #[test]
@@ -4440,27 +3512,6 @@ mod tests {
             summed += annotation.row_tech;
         }
         assert_eq!(summed, counts);
-    }
-    #[test]
-    fn foot_side_arithmetic_matches_hold_switch_classification() {
-        let feet = [
-            Foot::None,
-            Foot::LeftHeel,
-            Foot::LeftToe,
-            Foot::RightHeel,
-            Foot::RightToe,
-        ];
-        for foot in feet {
-            for initial in feet {
-                let expected = (matches!(foot, Foot::LeftHeel | Foot::LeftToe)
-                    && !matches!(initial, Foot::LeftHeel | Foot::LeftToe))
-                    || (matches!(foot, Foot::RightHeel | Foot::RightToe)
-                        && !matches!(initial, Foot::RightHeel | Foot::RightToe));
-                let side = foot_side(foot);
-                let switched = side != 0 && side != foot_side(initial);
-                assert_eq!(switched, expected);
-            }
-        }
     }
     #[test]
     fn annotation_rows_align_with_parity_rows() {
