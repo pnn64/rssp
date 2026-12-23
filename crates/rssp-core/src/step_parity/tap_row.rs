@@ -16,7 +16,8 @@ use super::row_step::{key_clears, repeatable_feet};
 use super::tap_list::{
     MAX_ENTRY_COST, continues_run, is_plain_tap, rank_cost, ranked_cost, solvable_gap,
 };
-use super::tap_run;
+use super::tap_run::{self, TapTable};
+use super::tap_settle::{self, Settled};
 use super::{
     DOUBLESTEP_WEIGHT, FOOT_MASKS, INVALID_COLUMN, LEFT_FOOT_MASK, LayerLink, NO_ARRANGEMENT,
     RIGHT_FOOT_MASK, SIDESWITCH_WEIGHT, SINGLE_COLS, SINGLE_PRED_SHIFT, SINGLE_STATE_COUNT,
@@ -57,12 +58,12 @@ pub(super) struct TapEdge {
 }
 
 #[derive(Clone, Copy)]
-struct TapSlot {
-    key: u32,
+pub(super) struct TapSlot {
+    pub(super) key: u32,
     state: u8,
 }
 
-static TAP_SLOTS: [[TapSlot; SLOTS]; SINGLE_COLS] = {
+pub(super) static TAP_SLOTS: [[TapSlot; SLOTS]; SINGLE_COLS] = {
     let mut slots = [[TapSlot {
         key: u32::MAX,
         state: 0,
@@ -184,6 +185,23 @@ impl TapStates {
         let doublesteps = foot == slot / FOOT_SLOTS && !edge.in_place;
         edge.costs[usize::from(doublesteps)] + if edge.replaces >= 2 { side } else { 0.0 }
     }
+
+    /// All costs apart from timing of a tap from the state with some key, after a tap with
+    /// the same foot if it `repeats`. The sideswitch cost is optional.
+    pub(super) fn cost_after(
+        &self,
+        key: u32,
+        col: usize,
+        foot: usize,
+        repeats: bool,
+        with_side: bool,
+    ) -> f32 {
+        let state = STATE_BASE4[key as usize % SINGLE_STATE_COUNT].id;
+        let edge = &self.edges[usize::from(state)][col][foot];
+        let doublesteps = repeats && !edge.in_place;
+        let switches = with_side && edge.replaces >= 2;
+        edge.costs[usize::from(doublesteps)] + if switches { SIDESWITCH_WEIGHT } else { 0.0 }
+    }
 }
 
 // Costs of one row's timing.
@@ -214,7 +232,8 @@ fn tap_costs(layout: &StageLayout, col: usize, elapsed: f32, after_live_hold: bo
     }
 }
 
-struct TapLayer {
+#[cfg_attr(test, derive(Default))]
+pub(super) struct TapLayer {
     // Solving writes each edge's slot before knowing whether it is new. A layer
     // has at most 26, so the write past its end stays within the array.
     slots: [u8; SLOTS],
@@ -222,6 +241,21 @@ struct TapLayer {
     // Position of each state's best predecessor in the layer before.
     preds: [u32; SLOTS],
     len: usize,
+}
+
+impl TapLayer {
+    #[cfg(test)]
+    pub(super) fn push(&mut self, slot: usize, cost: f32) {
+        self.slots[self.len] = slot as u8;
+        self.costs[self.len] = cost;
+        self.len += 1;
+    }
+
+    /// The slots and costs of its states in insertion order.
+    pub(super) fn states(&self) -> impl Iterator<Item = (usize, f32)> {
+        let states = self.slots.iter().zip(&self.costs).take(self.len);
+        states.map(|(&slot, &cost)| (usize::from(slot) % SLOTS, cost))
+    }
 }
 
 /// Solves one row from the arrangement, repeatable feet, and cost of each state
@@ -280,41 +314,25 @@ fn push_layer(nodes: &mut Vec<u32>, col: usize, layer: &TapLayer, prev_len: usiz
     }));
 }
 
-/// Solves consecutive plain taps from row `start` on, `elapsed` after the layer
-/// at `prev_start`, handing over to a precomputed run where one begins. Returns
-/// the first unsolved row and the start of the last layer.
-pub(super) fn solve_taps(
-    g: &mut StepParityGenerator,
-    start: usize,
-    prev_start: usize,
-    elapsed: f32,
-) -> Option<(usize, usize)> {
-    let mut last = &g.rows[start];
-    let valid_cost = |link: &LayerLink| (0.0..MAX_ENTRY_COST).contains(&link.cost);
-    if !is_plain_tap(last) || !solvable_gap(elapsed) || !g.prev_links.iter().all(valid_cost) {
-        return None;
-    }
-    let (states, table) = (g.tap_states?, g.tap_table?);
-    let after_live_hold = start > 0 && g.rows[start - 1].has_live_hold;
-    let mut col = last.note_mask.trailing_zeros() as usize % SINGLE_COLS;
-    let costs = tap_costs(g.layout, col, elapsed, after_live_hold);
-    let entry = g.single_nodes[prev_start..].iter().zip(&g.prev_links);
-    let from = entry.map(|(&key, link)| {
-        let base = if start == 0 {
-            &START_BASE4
-        } else {
-            &STATE_BASE4[key as usize % SINGLE_STATE_COUNT]
-        };
-        (base.id, repeatable_feet(key), link.cost)
-    });
-    let mut layer = solve_layer(states, &costs, col, from);
-    let mut layer_start = g.single_nodes.len();
-    push_layer(&mut g.single_nodes, col, &layer, g.prev_links.len());
+fn store_costs(g: &mut StepParityGenerator, layer: &TapLayer) {
+    g.prev_links.clear();
+    let costs = layer.costs.iter().take(layer.len);
+    g.prev_links.extend(costs.map(|&cost| LayerLink { cost }));
+}
 
-    let mut solved = start + 1;
-    let mut shape = tap_run::find_shape(table, col, &layer.slots[..layer.len]);
-    for row in &g.rows[solved..] {
-        if shape.is_some() || !continues_run(row, last) {
+/// As `tap_settle` from the layer after a tap on `col`, but one state after the other.
+// Kept apart from the caller, as processors with wide vectors never get here.
+#[inline(never)]
+fn settle_by_state(
+    g: &mut StepParityGenerator,
+    states: &TapStates,
+    table: &TapTable,
+    mut settled: Settled,
+    (mut layer, mut col): (TapLayer, usize),
+) -> Settled {
+    let mut last = &g.rows[settled.solved - 1];
+    for row in &g.rows[settled.solved..] {
+        if settled.shape.is_some() || !continues_run(row, last) {
             break;
         }
         let next_col = row.note_mask.trailing_zeros() as usize % SINGLE_COLS;
@@ -326,16 +344,70 @@ pub(super) fn solve_taps(
             (TAP_SLOTS[col][slot].state, side, cost)
         });
         let next = solve_layer(states, &costs, next_col, from);
-        layer_start = g.single_nodes.len();
+        settled.start = g.single_nodes.len();
         push_layer(&mut g.single_nodes, next_col, &next, layer.len);
         (layer, last, col) = (next, row, next_col);
-        shape = tap_run::find_shape(table, col, &layer.slots[..layer.len]);
-        solved += 1;
+        settled.shape = tap_run::find_shape(table, col, &layer.slots[..layer.len]);
+        settled.solved += 1;
     }
+    store_costs(g, &layer);
+    settled
+}
 
-    g.prev_links.clear();
-    let costs = layer.costs.iter().take(layer.len);
-    g.prev_links.extend(costs.map(|&cost| LayerLink { cost }));
+/// Solves consecutive plain taps from row `start` on, `elapsed` after the layer
+/// at `prev_start`, handing over to a precomputed run where one begins. Returns
+/// the first unsolved row and the start of the last layer.
+pub(super) fn solve_taps(
+    g: &mut StepParityGenerator,
+    start: usize,
+    prev_start: usize,
+    elapsed: f32,
+) -> Option<(usize, usize)> {
+    let row = &g.rows[start];
+    let valid_cost = |link: &LayerLink| (0.0..MAX_ENTRY_COST).contains(&link.cost);
+    if !is_plain_tap(row) || !solvable_gap(elapsed) || !g.prev_links.iter().all(valid_cost) {
+        return None;
+    }
+    let (states, table) = (g.tap_states?, g.tap_table?);
+    // The layer before was solved with this table, so it is close at hand.
+    let numbers = g.single_table?;
+    let after_live_hold = start > 0 && g.rows[start - 1].has_live_hold;
+    let col = row.note_mask.trailing_zeros() as usize % SINGLE_COLS;
+    let costs = tap_costs(g.layout, col, elapsed, after_live_hold);
+    let entry = g.single_nodes[prev_start..].iter().zip(&g.prev_links);
+    let from = entry.map(|(&key, link)| {
+        let state = if start == 0 {
+            START
+        } else {
+            numbers.arrangement(key)
+        };
+        (state, repeatable_feet(key), link.cost)
+    });
+    let layer = solve_layer(states, &costs, col, from);
+    let layer_start = g.single_nodes.len();
+    push_layer(&mut g.single_nodes, col, &layer, g.prev_links.len());
+
+    let shape = tap_run::find_shape(table, col, &layer.slots[..layer.len]);
+    let mut settled = Settled {
+        solved: start + 1,
+        start: layer_start,
+        shape,
+    };
+    let next = g.rows.get(start + 1);
+    if shape.is_none() && next.is_some_and(|next| continues_run(next, &g.rows[start])) {
+        settled = if let Some(settling) = g.settle_table {
+            tap_settle::settle_taps(g, table, settling, &layer, (col, start + 1))
+        } else {
+            settle_by_state(g, states, table, settled, (layer, col))
+        };
+    } else {
+        store_costs(g, &layer);
+    }
+    let Settled {
+        solved,
+        start: layer_start,
+        shape,
+    } = settled;
     if let Some(shape) = shape {
         let run_end = tap_run::solve_tap_run(g, table, shape, solved);
         if run_end > solved {

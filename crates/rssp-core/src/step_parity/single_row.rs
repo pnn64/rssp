@@ -9,14 +9,14 @@
 //
 // Cache contract: process lifetime, shared by all threads through a OnceLock and
 // immutable once built. Creating parity scratch warms it without allocating. It
-// has a fixed size under 50 KiB, mostly unused entries between arrangements, and
+// has a fixed size under 68 KiB, half of it unused entries between arrangements, and
 // holds every placement and arrangement, so lookups never miss, evict, or
 // allocate.
 use super::lanes::{self, LANES, Lanes, Words};
 use super::row_step::{
     MAX_PLACED, PlacementTable, key_clears, on_one_side, repeatable_feet, spots, weigh,
 };
-use super::tap_list::{MAX_ENTRY_COST, rank_cost, ranked_cost, solvable_gap};
+use super::tap_list::{MAX_ENTRY_COST, ranked_cost, solvable_gap};
 use super::tap_row::{ARRANGEMENTS, START};
 use super::{
     BRACKETJACK_WEIGHT, BRACKETTAP_WEIGHT, DOUBLESTEP_WEIGHT, FOOT_MASKS, HOLDSWITCH_WEIGHT,
@@ -33,8 +33,9 @@ const MASKS: usize = 1 << SINGLE_COLS;
 // Only four notes have more placements than lanes.
 const MASK_BLOCKS: usize = 2;
 const BLOCKS: usize = MASKS + 1;
-// A foot comes from one of the columns, or if unplaced from the last entry.
-const SOURCES: usize = SINGLE_COLS + 1;
+// A foot comes from one of the columns, or if unplaced from the entry after them.
+// The others are never used, and make any number a valid index once masked.
+const SOURCES: usize = 2 * SINGLE_COLS;
 // Above the size of every layer.
 const MAX_STATES: usize = 512;
 
@@ -100,10 +101,14 @@ struct Placements {
 
 /// What an edge takes from the arrangement it leaves.
 #[derive(Clone, Copy)]
+#[repr(C, align(32))]
 struct Source {
     // As from `key_clears`.
     left_clear: [u32; 4],
     right_clear: [u32; 4],
+    // Holdswitches onto each column by the number of the foot holding it, modulo four.
+    // They cost nothing if a foot of that side already stands there.
+    switches: [[u32; 4]; SINGLE_COLS],
     spots: u32,
     // The spin class it spins to, if any.
     spins_to: u32,
@@ -119,22 +124,49 @@ pub(super) struct SingleTable {
     sources: [Source; ARRANGEMENTS + 1],
     // Facing cost, then arrangement and spin class, by column bits of a key.
     results: [[u32; 2]; SINGLE_STATE_COUNT],
-    // By held column and the source of the foot holding it.
-    hold_switch: [[f32; SOURCES]; SINGLE_COLS],
     // By source and target column.
     movement: [[f32; SINGLE_COLS]; SINGLE_COLS],
+}
+
+impl SingleTable {
+    /// The number of the arrangement in a key.
+    #[inline(always)]
+    pub(super) const fn arrangement(&self, key: u32) -> u8 {
+        (self.results[key as usize % SINGLE_STATE_COUNT][1] >> ID_SHIFT) as u8
+    }
 }
 
 const fn mask_if(applies: bool) -> u32 {
     (applies as u32).wrapping_neg()
 }
 
-fn source(columns: usize, base: &StateBase4, spin: &[u8; SINGLE_STATE_COUNT]) -> Source {
+fn source(
+    layout: &StageLayout,
+    columns: usize,
+    base: &StateBase4,
+    spin: &[u8; SINGLE_STATE_COUNT],
+) -> Source {
     let (left_clear, right_clear) = key_clears(columns as u32);
     let [_, feet @ ..] = base.where_the_feet_are;
+    let switches = |column: usize| {
+        // The right toe is number four.
+        [3, 0, 1, 2].map(|foot| {
+            let from = feet[foot];
+            let side = [LEFT_FOOT_MASK, RIGHT_FOOT_MASK][foot / 2];
+            let cost = if base.spots & spots(side, 1 << column) != 0 {
+                0.0
+            } else if from == INVALID_COLUMN {
+                HOLDSWITCH_WEIGHT
+            } else {
+                layout_hold_switch_cost(layout, column, from as usize)
+            };
+            cost.to_bits()
+        })
+    };
     Source {
         left_clear,
         right_clear,
+        switches: std::array::from_fn(switches),
         spots: base.spots,
         // Two states facing backward in opposite turns, classes one and two, spin.
         spins_to: match spin[columns] & 0b11 {
@@ -202,11 +234,12 @@ fn build_table(
     facing: &[f32; SINGLE_STATE_COUNT],
     spin: &[u8; SINGLE_STATE_COUNT],
 ) -> SingleTable {
+    #[allow(clippy::large_stack_arrays)] // Built once, on its way into the static.
     let mut table = SingleTable {
         blocks: [BLOCK; BLOCKS],
         placements: [Placements::default(); MASKS],
         // The start comes last. The other entries are filled in below.
-        sources: [source(0, &START_BASE4, spin); ARRANGEMENTS + 1],
+        sources: [source(layout, 0, &START_BASE4, spin); ARRANGEMENTS + 1],
         results: std::array::from_fn(|columns| {
             let id = u32::from(STATE_BASE4[columns].id) << ID_SHIFT;
             [
@@ -214,22 +247,13 @@ fn build_table(
                 id | u32::from(spin[columns] >> 2),
             ]
         }),
-        hold_switch: std::array::from_fn(|column| {
-            std::array::from_fn(|from| {
-                if from < SINGLE_COLS {
-                    layout_hold_switch_cost(layout, column, from)
-                } else {
-                    HOLDSWITCH_WEIGHT
-                }
-            })
-        }),
         movement: std::array::from_fn(|from| {
             std::array::from_fn(|to| layout_movement_cost(layout, to, from))
         }),
     };
     for (columns, base) in STATE_BASE4.iter().enumerate() {
         if base.id != NO_ARRANGEMENT {
-            table.sources[usize::from(base.id)] = source(columns, base, spin);
+            table.sources[usize::from(base.id)] = source(layout, columns, base, spin);
         }
     }
     build_blocks(layout, placements, &mut table);
@@ -417,28 +441,50 @@ struct Work {
 #[derive(Default)]
 pub(super) struct SingleRows(Option<Work>);
 
-// The side that can jack or doublestep, see `repeatable_feet`, by the feet that
-// moved without holding: neither, left, or right.
-static REPEATS: [u8; 16] = {
-    let mut sides = [0; 16];
-    let mut feet = 0;
-    while feet < sides.len() {
-        sides[feet] = match repeatable_feet((feet as u32) << MOVED_SHIFT) {
-            0 => 0,
-            LEFT_FOOT_MASK => 1,
-            _ => 2,
+/// What the feet of a state's last step mean for the next, by the highest byte of its
+/// key.
+#[derive(Clone, Copy)]
+struct Stepped {
+    // The side that can jack or doublestep, see `repeatable_feet`: neither, left, or
+    // right.
+    repeats: u8,
+    // Whether the left and the right side moved, one bit each.
+    sides: u8,
+}
+
+static STEPPED: [Stepped; 256] = {
+    let mut stepped = [Stepped {
+        repeats: 0,
+        sides: 0,
+    }; 256];
+    let mut step = 0;
+    while step < stepped.len() {
+        let left = step & LEFT_FOOT_MASK as usize != 0;
+        let right = step & RIGHT_FOOT_MASK as usize != 0;
+        stepped[step] = Stepped {
+            repeats: match repeatable_feet((step as u32) << MOVED_SHIFT) {
+                0 => 0,
+                LEFT_FOOT_MASK => 1,
+                _ => 2,
+            },
+            sides: left as u8 | (right as u8) << 1,
         };
-        feet += 1;
+        step += 1;
     }
-    sides
+    stepped
 };
+// The feet of a side in `Source::spots`, by the numbers in `Stepped::repeats`.
+static SIDE_SPOTS: [u32; 4] = [0, 0x0000_ffff, 0xffff_0000, 0];
+
+/// Stands for any number of placements.
+const ANY: usize = 0;
 
 /// Relaxes every edge into the new layer in `work` and returns its length. `PLAIN`
 /// rows, without holds or mines, compile without those terms, and others with as
-/// many holds as `HOLDS`.
+/// many holds as `HOLDS`. The number of placements is `WIDTH` unless that is `ANY`.
 #[allow(clippy::too_many_lines)] // The terms of one cost, in the order they add up.
 #[inline(always)]
-fn relax<V: Lanes, const PLAIN: bool, const HOLDS: usize>(
+fn relax<V: Lanes, const PLAIN: bool, const HOLDS: usize, const WIDTH: usize>(
     table: &SingleTable,
     placements: Placements,
     costs: &RowCosts,
@@ -452,47 +498,34 @@ fn relax<V: Lanes, const PLAIN: bool, const HOLDS: usize>(
         mask &= mask.wrapping_sub(1);
         column
     });
+    let width = if WIDTH == ANY {
+        usize::from(placements.len)
+    } else {
+        WIDTH
+    };
     let blocks = &table.blocks[usize::from(placements.first)..];
+    let (first_blocks, _) = blocks.split_at(width.div_ceil(LANES));
     let zero = V::splat(0);
     let mut len = 0;
     for (index, (key, initial_cost)) in layer.enumerate() {
         let columns = key & (SINGLE_STATE_COUNT as u32 - 1);
-        let id = table.results[columns as usize][1] >> ID_SHIFT;
         let id = if is_start {
-            usize::from(START)
+            START
         } else {
-            id as usize
+            table.arrangement(columns)
         };
-        let source = &table.sources[id.min(ARRANGEMENTS)];
+        let source = &table.sources[usize::from(id)];
         let from = source.from.map(|from| usize::from(from) % SOURCES);
-        let free = key >> MOVED_SHIFT & !(key >> (MOVED_SHIFT + 4)) & 0x0f;
-        let repeats = usize::from(REPEATS[free as usize]) % 3;
-        let left_moved = key >> MOVED_SHIFT & u32::from(LEFT_FOOT_MASK) != 0;
-        let right_moved = key >> MOVED_SHIFT & u32::from(RIGHT_FOOT_MASK) != 0;
-        let sides_moved = usize::from(left_moved) + 2 * usize::from(right_moved);
-        // Holdswitches onto each held column by the number of the foot holding it,
-        // modulo four. They cost nothing if a foot of that side already stands there.
-        let switches: [[u32; 4]; HOLDS] = hold_columns.map(|column| {
-            if column >= SINGLE_COLS {
-                return [0; 4];
-            }
-            let onto = from.map(|from| table.hold_switch[column][from]);
-            let left = source.spots & spots(LEFT_FOOT_MASK, 1 << column) == 0;
-            let right = source.spots & spots(RIGHT_FOOT_MASK, 1 << column) == 0;
-            [
-                weigh(right, onto[3]),
-                weigh(left, onto[0]),
-                weigh(left, onto[1]),
-                weigh(right, onto[2]),
-            ]
-            .map(f32::to_bits)
-        });
+        let Stepped { repeats, sides } = STEPPED[(key >> MOVED_SHIFT) as usize];
+        let (repeats, sides_moved) = (usize::from(repeats) % 4, usize::from(sides) % 4);
+        let switches: [&[u32; 4]; HOLDS] =
+            hold_columns.map(|column| source.switches.get(column).unwrap_or(&[0; 4]));
         let kept = V::splat(columns & !placements.fields);
         let spots = V::splat(source.spots);
-        let repeated = V::splat(source.spots & [0, 0x0000_ffff, 0xffff_0000][repeats]);
+        let repeated = spots.and(V::splat(SIDE_SPOTS[repeats]));
 
-        let mut lanes_left = usize::from(placements.len);
-        for (block, row) in blocks.iter().zip(&work.blocks) {
+        let mut lanes_left = width;
+        for (block, row) in first_blocks.iter().zip(&work.blocks) {
             let (moved, jack_spots) = if PLAIN {
                 (V::load(&block.moved), V::load(&block.spots))
             } else {
@@ -506,11 +539,11 @@ fn relax<V: Lanes, const PLAIN: bool, const HOLDS: usize>(
                 .or(right.pick(&source.right_clear));
             let key = V::load(&block.key);
             let columns = kept.without(clear).or(key);
-            let (facing, result) = columns.look_up(&table.results);
+            let (facing, result) = columns.look_up::<_, WIDTH>(&table.results);
 
             let not_jacked = jack_spots.and(repeated).is_zero();
             let entry =
-                V::load(&row.entry[0]).or_else(not_jacked, V::load(&row.entry[1 + repeats]));
+                V::load(&row.entry[0]).or_else(not_jacked, V::load(&row.entry[(1 + repeats) % 4]));
             let (mut cost, one_side) = if PLAIN {
                 (entry, V::load(&block.one_side))
             } else {
@@ -518,7 +551,7 @@ fn relax<V: Lanes, const PLAIN: bool, const HOLDS: usize>(
                 let one_side = left.pick(&MOVES).xor(right.pick(&MOVES));
                 let no_mine = columns.and(V::splat(costs.mine_fields)).is_zero();
                 let mut switch = zero;
-                for (&column, by_foot) in hold_columns.iter().zip(&switches) {
+                for (&column, by_foot) in hold_columns.iter().zip(switches) {
                     switch = switch.add(key.shift_down(3 * column as u32).pick(by_foot));
                 }
                 let cost = V::splat_cost(MINE_WEIGHT)
@@ -561,21 +594,20 @@ fn relax<V: Lanes, const PLAIN: bool, const HOLDS: usize>(
                 keys = keys.or(V::load(&row.held));
             }
 
-            let edges = keys.store().into_iter().zip(totals.store());
-            for (key, total) in edges.take(lanes_left) {
-                let found = &mut work.found[(key >> ID_SHIFT) as usize % RESULTS];
+            // Ordered as by `rank_cost`.
+            let ranks = totals.above(V::splat(index as u32));
+            let results = keys.shift_down(ID_SHIFT).and(V::splat(RESULTS as u32 - 1));
+            let edges = keys.store().into_iter().zip(results.store()).zip(ranks);
+            for ((key, result), rank) in edges.take(lanes_left.min(LANES)) {
+                let found = &mut work.found[result as usize % RESULTS];
                 let is_new = *found == VACANT;
                 let state = if is_new { len } else { usize::from(*found) } % MAX_STATES;
                 *found = state as u16;
                 work.keys[state] = key;
-                let rank = rank_cost(f32::from_bits(total), index as u32);
                 work.best[state] = work.best[state].min(rank);
                 len += usize::from(is_new);
             }
-            if lanes_left <= LANES {
-                break;
-            }
-            lanes_left -= LANES;
+            lanes_left = lanes_left.saturating_sub(LANES);
         }
     }
     len
@@ -621,11 +653,17 @@ fn solve_row_in<V: Lanes>(
     // Called by name in each arm, as calls through a pointer would not inline and
     // so miss the caller's instructions.
     let start = step.is_start;
-    let len = match row.hold_mask.count_ones() {
-        0 if is_plain => relax::<V, true, 0>(table, placements, &costs, work, layer, start),
-        0 => relax::<V, false, 0>(table, placements, &costs, work, layer, start),
-        1 => relax::<V, false, 1>(table, placements, &costs, work, layer, start),
-        _ => relax::<V, false, SINGLE_COLS>(table, placements, &costs, work, layer, start),
+    let len = match (row.hold_mask.count_ones(), placements.len) {
+        (0, 2) if is_plain => relax::<V, true, 0, 2>(table, placements, &costs, work, layer, start),
+        (0, 6) if is_plain => relax::<V, true, 0, 6>(table, placements, &costs, work, layer, start),
+        (0, _) if is_plain => {
+            relax::<V, true, 0, ANY>(table, placements, &costs, work, layer, start)
+        }
+        (0, _) => relax::<V, false, 0, ANY>(table, placements, &costs, work, layer, start),
+        (1, 2) => relax::<V, false, 1, 2>(table, placements, &costs, work, layer, start),
+        (1, 6) => relax::<V, false, 1, 6>(table, placements, &costs, work, layer, start),
+        (1, _) => relax::<V, false, 1, ANY>(table, placements, &costs, work, layer, start),
+        _ => relax::<V, false, SINGLE_COLS, ANY>(table, placements, &costs, work, layer, start),
     }
     .min(MAX_STATES);
 
@@ -695,7 +733,7 @@ mod tests {
 
     #[test]
     fn single_table_stays_compact() {
-        assert!(size_of::<SingleTable>() <= 50 * 1024);
+        assert!(size_of::<SingleTable>() <= 68 * 1024);
         assert_eq!(size_of::<Block>(), 15 * size_of::<Words>());
     }
 

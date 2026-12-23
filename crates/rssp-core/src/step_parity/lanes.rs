@@ -30,18 +30,25 @@ pub(super) trait Lanes: Copy {
     fn add(self, other: Self) -> Self;
     fn sub(self, other: Self) -> Self;
     fn mul(self, other: Self) -> Self;
+    fn div(self, other: Self) -> Self;
     /// The lower of two costs.
     fn min(self, other: Self) -> Self;
     /// The lowest cost of each half, in all of its lanes.
     fn lowest(self) -> Self;
+    /// As `min` and `lowest`, for any integers.
+    fn least(self, other: Self) -> Self;
+    fn least_of_half(self) -> Self;
     fn swap_halves(self) -> Self;
     /// Four quotients, in both halves.
     fn quotients(dividends: &[f32; 4], divisor: f32) -> Self;
 
     /// Words of a table by the lowest two bits of each lane.
     fn pick(self, table: &[u32; 4]) -> Self;
-    /// Both words of the table entry at each lane, taken modulo its length.
-    fn look_up<const N: usize>(self, table: &[[u32; 2]; N]) -> (Self, Self);
+    /// Double words of these lanes above those of others.
+    fn above(self, low: Self) -> [u64; LANES];
+    /// Both words of the table entry at each lane, taken modulo its length. Only the first
+    /// `WIDTH` lanes are needed, or all if that is zero.
+    fn look_up<const N: usize, const WIDTH: usize>(self, table: &[[u32; 2]; N]) -> (Self, Self);
 
     /// Words of two tables, one after the other, by index.
     #[inline(always)]
@@ -89,6 +96,8 @@ pub(super) trait Four: Copy {
     fn div(self, other: Self) -> Self;
     fn min(self, other: Self) -> Self;
     fn lowest(self) -> Self;
+    fn least(self, other: Self) -> Self;
+    fn least_of_all(self) -> Self;
     fn pick(self, table: &Quad) -> Self;
 }
 
@@ -203,6 +212,21 @@ impl<F: Four> Lanes for Halves<F> {
     }
 
     #[inline(always)]
+    fn div(self, other: Self) -> Self {
+        self.zip(other, F::div)
+    }
+
+    #[inline(always)]
+    fn least(self, other: Self) -> Self {
+        self.zip(other, F::least)
+    }
+
+    #[inline(always)]
+    fn least_of_half(self) -> Self {
+        self.map(F::least_of_all)
+    }
+
+    #[inline(always)]
     fn swap_halves(self) -> Self {
         Self(self.1, self.0)
     }
@@ -220,12 +244,19 @@ impl<F: Four> Lanes for Halves<F> {
     }
 
     #[inline(always)]
-    fn look_up<const N: usize>(self, table: &[[u32; 2]; N]) -> (Self, Self) {
-        let entries = self.store().map(|index| table[index as usize % N]);
-        (
-            Self::load(&entries.map(|[word, _]| word)),
-            Self::load(&entries.map(|[_, word]| word)),
-        )
+    fn above(self, low: Self) -> [u64; LANES] {
+        let (low, high) = (low.store(), self.store());
+        std::array::from_fn(|lane| u64::from(high[lane]) << 32 | u64::from(low[lane]))
+    }
+
+    #[inline(always)]
+    fn look_up<const N: usize, const WIDTH: usize>(self, table: &[[u32; 2]; N]) -> (Self, Self) {
+        let at = self.store();
+        let (mut first, mut second) = ([0; LANES], [0; LANES]);
+        for lane in 0..if WIDTH == 0 { LANES } else { WIDTH } {
+            [first[lane], second[lane]] = table[at[lane] as usize % N];
+        }
+        (Self::load(&first), Self::load(&second))
     }
 }
 
@@ -342,6 +373,16 @@ impl Four for Quad {
     }
 
     #[inline(always)]
+    fn least(self, other: Self) -> Self {
+        Four::min(self, other)
+    }
+
+    #[inline(always)]
+    fn least_of_all(self) -> Self {
+        self.lowest()
+    }
+
+    #[inline(always)]
     fn pick(self, table: &Quad) -> Self {
         self.map(|index| table[index as usize % 4])
     }
@@ -360,10 +401,10 @@ mod sse2 {
     use super::{Four, Quad};
     use simd::{
         __m128, __m128i, _mm_add_epi32, _mm_add_ps, _mm_and_si128, _mm_andnot_si128,
-        _mm_castps_si128, _mm_castsi128_ps, _mm_cmpeq_epi8, _mm_cmpeq_epi32, _mm_cvtsi32_si128,
-        _mm_div_ps, _mm_loadu_si128, _mm_min_ps, _mm_movemask_ps, _mm_mul_ps, _mm_or_si128,
-        _mm_set1_epi32, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_epi32, _mm_srl_epi32,
-        _mm_storeu_si128, _mm_sub_ps, _mm_xor_si128,
+        _mm_castps_si128, _mm_castsi128_ps, _mm_cmpeq_epi8, _mm_cmpeq_epi32, _mm_cmpgt_epi32,
+        _mm_cvtsi32_si128, _mm_div_ps, _mm_loadu_si128, _mm_min_ps, _mm_movemask_ps, _mm_mul_ps,
+        _mm_or_si128, _mm_set1_epi32, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_epi32,
+        _mm_srl_epi32, _mm_storeu_si128, _mm_sub_ps, _mm_xor_si128,
     };
 
     #[derive(Clone, Copy)]
@@ -482,6 +523,21 @@ mod sse2 {
         fn lowest(self) -> Self {
             let pairs = self.min(Self(unsafe { _mm_shuffle_epi32::<0b01_00_11_10>(self.0) }));
             pairs.min(Self(unsafe { _mm_shuffle_epi32::<0b10_11_00_01>(pairs.0) }))
+        }
+
+        // Without a minimum for them, unsigned words are compared as signed ones.
+        #[inline(always)]
+        fn least(self, other: Self) -> Self {
+            let flip = Self::splat(1 << 31);
+            let (a, b) = (self.xor(flip), other.xor(flip));
+            let is_greater = Self(unsafe { _mm_cmpgt_epi32(a.0, b.0) });
+            self.without(is_greater).or(other.and(is_greater))
+        }
+
+        #[inline(always)]
+        fn least_of_all(self) -> Self {
+            let pairs = self.least(Self(unsafe { _mm_shuffle_epi32::<0b01_00_11_10>(self.0) }));
+            pairs.least(Self(unsafe { _mm_shuffle_epi32::<0b10_11_00_01>(pairs.0) }))
         }
 
         // Without a variable shuffle, each table entry goes to the lanes naming it.
@@ -623,6 +679,16 @@ mod neon {
             Self::splat(unsafe { vminvq_u32(self.0) })
         }
 
+        #[inline(always)]
+        fn least(self, other: Self) -> Self {
+            self.min(other)
+        }
+
+        #[inline(always)]
+        fn least_of_all(self) -> Self {
+            self.lowest()
+        }
+
         // As for SSE2.
         #[inline(always)]
         fn pick(self, table: &Quad) -> Self {
@@ -644,15 +710,16 @@ mod avx2 {
     use super::{LANES, Lanes, Words};
     use simd::{
         __m256, __m256i, _mm_castps_si128, _mm_cvtsi32_si128, _mm_div_ps, _mm_loadl_epi64,
-        _mm_loadu_ps, _mm_loadu_si128, _mm_set1_ps, _mm_unpacklo_epi64, _mm256_add_epi32,
-        _mm256_add_ps, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
+        _mm_loadu_ps, _mm_loadu_si128, _mm_set1_ps, _mm_setzero_si128, _mm_unpacklo_epi64,
+        _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
         _mm256_broadcastsi128_si256, _mm256_castps_si256, _mm256_castsi128_si256,
         _mm256_castsi256_ps, _mm256_cmpeq_epi8, _mm256_cmpeq_epi32, _mm256_cvtepu8_epi32,
-        _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_min_epu32, _mm256_movemask_ps,
-        _mm256_mul_ps, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_permutevar_ps,
-        _mm256_permutevar8x32_epi32, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_shuffle_epi32,
-        _mm256_shuffle_ps, _mm256_slli_epi32, _mm256_srl_epi32, _mm256_storeu_si256, _mm256_sub_ps,
-        _mm256_xor_si256,
+        _mm256_div_ps, _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_min_epu32,
+        _mm256_movemask_ps, _mm256_mul_ps, _mm256_or_si256, _mm256_permute2x128_si256,
+        _mm256_permutevar_ps, _mm256_permutevar8x32_epi32, _mm256_set1_epi32, _mm256_setzero_si256,
+        _mm256_shuffle_epi32, _mm256_shuffle_ps, _mm256_slli_epi32, _mm256_srl_epi32,
+        _mm256_storeu_si256, _mm256_sub_ps, _mm256_unpackhi_epi32, _mm256_unpacklo_epi32,
+        _mm256_xor_si256, _mm256_zextsi128_si256,
     };
 
     /// Only for functions compiled with AVX2.
@@ -759,6 +826,11 @@ mod avx2 {
         }
 
         #[inline(always)]
+        fn div(self, other: Self) -> Self {
+            Self::of_costs(unsafe { _mm256_div_ps(self.costs(), other.costs()) })
+        }
+
+        #[inline(always)]
         fn min(self, other: Self) -> Self {
             Self(unsafe { _mm256_min_epu32(self.0, other.0) })
         }
@@ -771,6 +843,16 @@ mod avx2 {
             pairs.min(Self(unsafe {
                 _mm256_shuffle_epi32::<0b10_11_00_01>(pairs.0)
             }))
+        }
+
+        #[inline(always)]
+        fn least(self, other: Self) -> Self {
+            self.min(other)
+        }
+
+        #[inline(always)]
+        fn least_of_half(self) -> Self {
+            self.lowest()
         }
 
         #[inline(always)]
@@ -809,16 +891,41 @@ mod avx2 {
             })
         }
 
+        #[inline(always)]
+        fn above(self, low: Self) -> [u64; LANES] {
+            let mut words = [0; LANES];
+            let (first, second) = words.split_at_mut(LANES / 2);
+            unsafe {
+                let a = _mm256_unpacklo_epi32(low.0, self.0);
+                let b = _mm256_unpackhi_epi32(low.0, self.0);
+                let halves = _mm256_permute2x128_si256::<0x20>(a, b);
+                _mm256_storeu_si256(first.as_mut_ptr().cast(), halves);
+                let halves = _mm256_permute2x128_si256::<0x31>(a, b);
+                _mm256_storeu_si256(second.as_mut_ptr().cast(), halves);
+            }
+            words
+        }
+
         // Gather instructions do the same, but are slow on many processors.
         #[inline(always)]
-        fn look_up<const N: usize>(self, table: &[[u32; 2]; N]) -> (Self, Self) {
+        fn look_up<const N: usize, const WIDTH: usize>(
+            self,
+            table: &[[u32; 2]; N],
+        ) -> (Self, Self) {
             let at = self.store();
+            let is_needed = |lane: usize| WIDTH == 0 || lane < WIDTH;
             let pair = |lane: usize| unsafe {
+                if !is_needed(lane) {
+                    return _mm_setzero_si128();
+                }
                 let [a, b] = [at[lane], at[lane + 1]]
                     .map(|index| _mm_loadl_epi64((&raw const table[index as usize % N]).cast()));
                 _mm_unpacklo_epi64(a, b)
             };
             let halves = |low: usize, high: usize| unsafe {
+                if !is_needed(high) {
+                    return _mm256_castsi256_ps(_mm256_zextsi128_si256(pair(low)));
+                }
                 let low = _mm256_castsi128_si256(pair(low));
                 _mm256_castsi256_ps(_mm256_inserti128_si256::<1>(low, pair(high)))
             };

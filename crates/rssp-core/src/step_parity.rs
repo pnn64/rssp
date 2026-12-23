@@ -11,9 +11,11 @@ mod single_row;
 mod tap_list;
 mod tap_row;
 mod tap_run;
+mod tap_settle;
 mod tap_tech;
 
-use tap_tech::TapTally;
+use tap_run::WideRows;
+use tap_tech::{LEAD_ROWS, TALLY_ROWS, TapTally};
 
 const INVALID_COLUMN: i8 = -1;
 const CLM_SECOND_INVALID: f32 = -1.0;
@@ -778,10 +780,11 @@ struct StepParityGenerator {
     facing_cost4: Option<&'static [f32; SINGLE_STATE_COUNT]>,
     spin_class4: Option<&'static [u8; SINGLE_STATE_COUNT]>,
     single_table: Option<&'static single_row::SingleTable>,
-    tap_edges: &'static [tap_list::TapEdges],
+    double_taps: Option<&'static tap_list::DoubleTaps>,
     tap_states: Option<&'static tap_row::TapStates>,
     tap_tech: &'static [u8],
     tap_table: Option<&'static tap_run::TapTable>,
+    settle_table: Option<&'static tap_settle::SettleTable>,
     column_count: usize,
     // Backtracking leaves the chosen state of each row in the last `rows.len()`
     // words, for doubles too. See `chosen_keys`.
@@ -795,6 +798,8 @@ struct StepParityGenerator {
     active_hold_ends: [f32; MAX_COLUMNS],
     // Upper bound of `active_hold_ends`, so rows past every hold skip the scan.
     last_hold_end: f32,
+    // What sizes the node arena.
+    wide_rows: WideRows,
 }
 
 fn parity_gen(cache: &'static LayoutCache, reserve_work: bool) -> StepParityGenerator {
@@ -805,6 +810,7 @@ fn parity_gen(cache: &'static LayoutCache, reserve_work: bool) -> StepParityGene
         .zip(spin_class4)
         .map(|(facing, spin)| tap_row::tap_states(&cache.layout, facing, spin));
     let tap_table = tap_states.map(|states| tap_run::tap_table(&cache.layout, states));
+    let settle_table = tap_states.and_then(tap_settle::settle_table);
     let single_table = facing_cost4.zip(spin_class4).map(|(facing, spin)| {
         single_row::single_table(&cache.layout, &cache.placements, facing, spin)
     });
@@ -820,10 +826,11 @@ fn parity_gen(cache: &'static LayoutCache, reserve_work: bool) -> StepParityGene
         facing_cost4,
         spin_class4,
         single_table,
-        tap_edges: &cache.tap_edges,
+        double_taps: cache.double_taps.as_deref(),
         tap_states,
         tap_tech: &cache.tap_tech,
         tap_table,
+        settle_table,
         single_nodes: Vec::new(),
         double_nodes: Vec::new(),
         rows: Vec::new(),
@@ -832,6 +839,7 @@ fn parity_gen(cache: &'static LayoutCache, reserve_work: bool) -> StepParityGene
         state_map: row_map_new(),
         active_hold_ends: [HOLD_END_NONE; MAX_COLUMNS],
         last_hold_end: HOLD_END_NONE,
+        wide_rows: WideRows::default(),
     }
 }
 
@@ -843,6 +851,7 @@ fn parity_reset(g: &mut StepParityGenerator, cols: usize) {
     g.rows.clear();
     g.active_hold_ends.fill(HOLD_END_NONE);
     g.last_hold_end = HOLD_END_NONE;
+    g.wide_rows = WideRows::default();
 }
 
 #[inline(always)]
@@ -860,6 +869,7 @@ fn parity_finish(g: &mut StepParityGenerator) -> bool {
 #[inline(always)]
 fn parity_finish_columns<const COLS: usize>(g: &mut StepParityGenerator) -> bool {
     let Some(best) = parity_dp_rows::<COLS>(g) else {
+        g.single_nodes.clear();
         return false;
     };
     parity_backtrack::<COLS>(g, best)
@@ -879,12 +889,14 @@ fn parity_analyze(
 fn parity_reserve(g: &mut StepParityGenerator) {
     // The arenas are empty here, so replacing one skips copying old nodes.
     if g.column_count == 4 {
-        let nodes = tap_run::estimate_nodes(&g.rows);
+        // Taps that settle by state leave whole layers too.
+        let settling = if g.settle_table.is_some() { 24 } else { 40 };
+        let nodes = 1 + g.rows.len() + g.wide_rows.estimate_nodes(12, settling);
         if nodes > g.single_nodes.capacity() {
             g.single_nodes = Vec::with_capacity(nodes);
         }
     } else {
-        let nodes = 1 + g.rows.len().saturating_mul(tap_list::TAP_SLOTS);
+        let nodes = 1 + g.wide_rows.estimate_nodes(32, 48);
         if nodes > g.double_nodes.capacity() {
             g.double_nodes = Vec::with_capacity(nodes);
         }
@@ -1095,16 +1107,29 @@ impl RowBlock {
     /// is at a valid second other than that of the row before, `last_second` for the
     /// first.
     #[inline(always)]
-    fn extend_taps(&self, out: &mut Vec<Row>, last_second: &mut f32) -> bool {
+    fn extend_taps(
+        &self,
+        out: &mut Vec<Row>,
+        wide_rows: &mut WideRows,
+        last_second: &mut f32,
+    ) -> bool {
         let mut filled = self.filled;
-        let mut opens = true;
-        out.extend((0..filled.count_ones()).map(|_| {
+        let len = filled.count_ones() as usize;
+        let (mut before, mut opens, mut wide) = (*last_second, true, 0);
+        out.reserve(len);
+        // Written as a loop to keep all that changes in registers.
+        for row in &mut out.spare_capacity_mut()[..len] {
             let index = take_row(&mut filled);
             let second = self.seconds[index];
-            opens &= second != *last_second && second != CLM_SECOND_INVALID;
-            *last_second = second;
-            tap_row(self.words[index], second, self.beats[index])
-        }));
+            opens &= second != before && second != CLM_SECOND_INVALID;
+            before = second;
+            let row = row.write(tap_row(self.words[index], second, self.beats[index]));
+            wide = wide << 1 | u32::from(row.note_count != 1);
+        }
+        // SAFETY: The loop wrote the next `len` rows.
+        unsafe { out.set_len(out.len() + len) };
+        *last_second = before;
+        wide_rows.count_block(wide, len);
         opens
     }
 }
@@ -1124,10 +1149,11 @@ fn parity_create_tap_rows_fixed<const LANES: usize>(
         block.read(rows);
         if !block.is_taps {
             g.rows.clear();
+            g.wide_rows = WideRows::default();
             return false;
         }
         if block.time_all(&mut cursor, beats) {
-            block.extend_taps(&mut g.rows, &mut 0.0);
+            block.extend_taps(&mut g.rows, &mut g.wide_rows, &mut 0.0);
             continue;
         }
         let mut filled = block.filled;
@@ -1135,6 +1161,7 @@ fn parity_create_tap_rows_fixed<const LANES: usize>(
             let at = take_row(&mut filled);
             block.time_row(&mut cursor, at, beats[at]);
             let row = tap_row(block.words[at], block.seconds[at], block.beats[at]);
+            g.wide_rows.count(row.note_count != 1);
             g.rows.push(row);
         }
     }
@@ -1145,7 +1172,7 @@ fn parity_create_tap_rows_fixed<const LANES: usize>(
 /// them changes nothing. Returns whether it did. The beats must ascend.
 #[inline(always)]
 fn push_tap_block(g: &mut StepParityGenerator, build: &mut RowBuild, block: &RowBlock) -> bool {
-    let len = g.rows.len();
+    let (len, wide_rows) = (g.rows.len(), g.wide_rows);
     let Some(open) = g.rows.last() else {
         return false;
     };
@@ -1155,11 +1182,12 @@ fn push_tap_block(g: &mut StepParityGenerator, build: &mut RowBuild, block: &Row
         return false;
     }
     let mut last_second = build.last_second;
-    let opens = block.extend_taps(&mut g.rows, &mut last_second);
+    let opens = block.extend_taps(&mut g.rows, &mut g.wide_rows, &mut last_second);
     if opens {
         build.last_second = last_second;
     } else {
         g.rows.truncate(len);
+        g.wide_rows = wide_rows;
     }
     opens
 }
@@ -1344,6 +1372,11 @@ fn start_row(g: &mut StepParityGenerator, build: &mut RowBuild, mut row: Row) {
     row.mine_mask = std::mem::take(&mut build.mine_mask);
     row.mine_i32_mask = std::mem::take(&mut build.mine_i32_mask);
     row.fake_mine_mask = std::mem::take(&mut build.fake_mine_mask);
+    // Rows that open without their notes are about to get a hold head.
+    let has_mines = row.mine_mask | row.fake_mine_mask != 0;
+    let in_hold = g.last_hold_end >= row.beat;
+    g.wide_rows
+        .count((row.note_count != 1) | has_mines | in_hold);
     g.rows.push(row);
 }
 
@@ -1511,6 +1544,10 @@ const fn single_layer_bound(active_mask: u8, hold_mask: u8, perm_count: usize) -
 #[allow(clippy::too_many_lines)]
 fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usize> {
     debug_assert_eq!(g.column_count, COLS);
+    if COLS != 4 {
+        // Runs of taps keep a word where backtracking stores the key of a row.
+        g.single_nodes.resize(g.rows.len(), 0);
+    }
     let start_id = parity_add_node::<COLS>(g, 0);
     let mut prev_start = start_id;
     g.prev_links.clear();
@@ -1586,7 +1623,7 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
 
         if COLS == 4 {
             assert!(
-                g.prev_links.len() + g.next_links.len() < tap_run::RUN_EXIT as usize,
+                g.prev_links.len() + g.next_links.len() < tap_settle::SETTLE_EXIT as usize,
                 "single-panel layer pair exceeded packed predecessor domain"
             );
             debug_assert_eq!(parity_node_len::<COLS>(g) - next_start, g.next_links.len());
@@ -1606,18 +1643,29 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
 fn parity_backtrack<const COLS: usize>(g: &mut StepParityGenerator, mut cur: usize) -> bool {
     // Every solved row left at least one word in the single arena. Counted from
     // the end, a row's key therefore lands at or past its own layer, which has
-    // been read by then, and never on the layers still to be read.
+    // been read by then, and never on the layers still to be read. For doubles that
+    // arena has just one word per row.
     let mut write = g.rows.len();
-    if COLS != 4 {
-        g.single_nodes.resize(write, 0);
-    }
     let keys_at = g.single_nodes.len() - write;
     while write > 0 {
         if COLS == 4
             && let Some(table) = g.tap_table
-            && (g.single_nodes[cur] >> SINGLE_PRED_SHIFT) & SINGLE_PRED_MASK >= tap_run::RUN_EXIT
+            && let delta = (g.single_nodes[cur] >> SINGLE_PRED_SHIFT) & SINGLE_PRED_MASK
+            && delta >= tap_settle::SETTLE_EXIT
         {
-            (write, cur) = tap_run::backtrack_run(g, table, keys_at, cur, write);
+            (write, cur) = if delta >= tap_run::RUN_EXIT {
+                tap_run::backtrack_run(g, table, keys_at, cur, write)
+            } else {
+                tap_settle::backtrack_settled(g, keys_at, cur, write)
+            };
+            continue;
+        }
+        if COLS != 4
+            && let pred = g.double_nodes[cur].pred
+            && pred >= tap_list::TAPS_EXIT
+            && pred != u32::MAX
+        {
+            (write, cur) = tap_list::backtrack_taps(g, cur, write);
             continue;
         }
         write -= 1;
@@ -1800,16 +1848,10 @@ fn calculate_tech_counts(
     debug_assert!(rows_fit_layout(rows, layout));
 
     let positions = |i: usize| hit_positions(keys[i], &rows[i]);
-    let mut taps = TapTally::new(layout, tap_tech);
-    taps.count(&rows[0], keys[0], 0.0);
-    for i in 1..rows.len() {
-        let (curr, prev) = (&rows[i], &rows[i - 1]);
-        if taps.count(curr, keys[i], curr.second - prev.second) {
-            continue;
-        }
-        // Other rows, and the taps that settle after them, go through the shared
-        // classifier. It also built the table, so counts here and the per-row
-        // annotation flags never drift.
+    // Rows other than taps, and the taps that settle after them, go through the
+    // shared classifier. It also built the table, so counts here and the per-row
+    // annotation flags never drift.
+    let mut classify = |i: usize| {
         let prev_prev_pos = if i > 1 {
             positions(i - 2)
         } else {
@@ -1817,8 +1859,8 @@ fn calculate_tech_counts(
         };
         classify_row_tech(
             layout,
-            curr,
-            prev,
+            &rows[i],
+            &rows[i - 1],
             keys[i],
             keys[i - 1],
             &positions(i),
@@ -1827,6 +1869,15 @@ fn calculate_tech_counts(
             i,
             &mut out,
         );
+    };
+    classify(1);
+    let mut taps = TapTally::new(layout, tap_tech);
+    for start in (LEAD_ROWS..rows.len()).step_by(TALLY_ROWS) {
+        let mut others = taps.count(rows, keys, start);
+        while others != 0 {
+            classify(start + others.trailing_zeros() as usize);
+            others &= others - 1;
+        }
     }
     out += taps.total();
     out
@@ -2150,28 +2201,25 @@ fn is_footswitch(prev: Foot, curr: Foot) -> bool {
 // afterwards, so concurrent readers need no locks. Callers may warm it by
 // creating parity scratch at load time; a first-use miss only enumerates the
 // fixed layout in memory and allocates twice (no I/O). Capacity is fixed at 85
-// single or 517 double placements with a range per mask, plus tap edges for doubles.
+// single or 517 double placements with a range per mask, plus tap costs for doubles.
 // Reads never allocate, miss, evict, or destroy entries. The OS reclaims storage
 // at process teardown.
 struct LayoutCache {
     layout: StageLayout,
     placements: row_step::PlacementTable,
-    tap_edges: Box<[tap_list::TapEdges]>,
+    double_taps: Option<Box<tap_list::DoubleTaps>>,
     tap_tech: Box<[u8]>,
 }
 
 fn layout_cache_new(layout: StageLayout) -> LayoutCache {
     let placements = row_step::placement_table(&layout);
-    let tap_edges = if layout_cols(&layout) == MAX_COLUMNS {
-        tap_list::tap_edges(&layout)
-    } else {
-        Box::default()
-    };
+    let is_double = layout_cols(&layout) == MAX_COLUMNS;
+    let double_taps = is_double.then(|| Box::new(tap_list::double_taps(&layout)));
     let tap_tech = tap_tech::tap_tech(&layout);
     LayoutCache {
         layout,
         placements,
-        tap_edges,
+        double_taps,
         tap_tech,
     }
 }

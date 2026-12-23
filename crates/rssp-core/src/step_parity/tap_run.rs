@@ -27,7 +27,7 @@ use super::lanes::{self, LANES, Lanes, Words};
 use super::tap_list::{is_plain_tap, solvable_gap};
 use super::tap_row::{FOOT_SLOTS, TapStates};
 use super::{
-    FOOT_MASKS, JACK_THRESHOLD, Row, SIDESWITCH_WEIGHT, SINGLE_COLS, SINGLE_PRED_SHIFT,
+    FOOT_MASKS, JACK_THRESHOLD, SIDESWITCH_WEIGHT, SINGLE_COLS, SINGLE_PRED_SHIFT,
     SLOW_FOOTSWITCH_IGNORE, SLOW_FOOTSWITCH_THRESHOLD, StageLayout, StepParityGenerator, TAP_FEET,
     foot_idx, is_within, layout_movement_cost, quick_jack_cost, tap_footswitch_cost,
 };
@@ -51,29 +51,35 @@ const SAME_SHIFT: usize = TAP_LAYER;
 const SHAPE_SHIFT: usize = 2 * TAP_LAYER;
 const RUN_ENTRY: u32 = 1 << 24;
 
-// Typical layer costs behind the arena estimate: a row outside a run, and the
-// taps after it that return to a run plus the layer written when the run ends.
-const GENERAL_NODES: usize = 12;
-const SETTLE_ROWS: usize = 4;
-const SETTLE_NODES: usize = 5 * TAP_LAYER;
-
 // One tap on a column from a layer whose last tap was on a given one.
 #[derive(Clone, Copy)]
 #[repr(C, align(32))]
-struct TapMove {
+pub(super) struct TapMove {
     // Fixed costs by source slot, for tapping with the other foot (`cross`) or
     // with the foot that tapped last (`same`).
     cross: Words,
     same: Words,
     // Undivided movement costs by the column moved from. The slot of the last column
     // is an unplaced foot, which comes from nowhere.
-    reach: [f32; SINGLE_COLS],
+    pub(super) reach: [f32; SINGLE_COLS],
     // The one from the last column, for the foot that is on it.
     reach_last: f32,
     // The sideswitch cost included in `cross` or `same`.
-    side: f32,
+    pub(super) side: f32,
     // Whether the last column is tapped again.
-    repeats: bool,
+    pub(super) repeats: bool,
+}
+
+impl TapMove {
+    /// The cost of moving the foot that tapped last, or of its jack.
+    #[inline(always)]
+    pub(super) fn same_step(&self, elapsed: f32) -> f32 {
+        let mut step = self.reach_last / elapsed;
+        if self.repeats && elapsed.to_bits() < JACK_THRESHOLD.to_bits() {
+            step += quick_jack_cost(elapsed);
+        }
+        step
+    }
 }
 
 pub(super) struct TapTable {
@@ -83,6 +89,13 @@ pub(super) struct TapTable {
     // Insertion rank above the slot number, so the lower tag wins a tie.
     tags: [[u8; TAP_LAYER]; TAP_SHAPES],
     next: [[u8; SINGLE_COLS]; TAP_SHAPES],
+}
+
+impl TapTable {
+    #[inline(always)]
+    pub(super) fn tap(&self, last: usize, col: usize) -> &TapMove {
+        &self.moves[last][col]
+    }
 }
 
 const SLOT_KEYS: [[u32; TAP_LAYER]; SINGLE_COLS] = {
@@ -256,6 +269,17 @@ pub(super) fn tap_table(layout: &StageLayout, states: &TapStates) -> &'static Ta
     TABLE.get_or_init(|| build_table(layout, states))
 }
 
+/// Finds the shape of a full layer from its slots in insertion order, modulo their
+/// number.
+#[inline(always)]
+pub(super) fn find_order(table: &TapTable, col: usize, slots: &[u8]) -> Option<usize> {
+    let slots = slots.iter().take(TAP_LAYER);
+    let code = slots.fold(col as u32, |code, &slot| {
+        code << 3 | (u32::from(slot) % TAP_LAYER as u32)
+    });
+    table.codes.binary_search(&code).ok()
+}
+
 /// Finds the shape of a full tap layer without toes from its slots in insertion
 /// order.
 pub(super) fn find_shape(table: &TapTable, col: usize, slots: &[u8]) -> Option<usize> {
@@ -269,29 +293,44 @@ pub(super) fn find_shape(table: &TapTable, col: usize, slots: &[u8]) -> Option<u
     table.codes.binary_search(&layer_code(col, slots)).ok()
 }
 
-/// Estimates the arena length for a chart: one word per tap inside a run, and
-/// whole layers for other rows and the taps that settle back into a run.
-pub(super) fn estimate_nodes(rows: &[Row]) -> usize {
-    let mut settling = SETTLE_ROWS;
-    let mut nodes = 1 + SETTLE_NODES;
-    for row in rows {
-        if !is_plain_tap(row) {
-            nodes += GENERAL_NODES + usize::from(settling == 0) * SETTLE_NODES;
-            settling = SETTLE_ROWS;
-        } else if settling == 0 {
-            nodes += 1;
-        } else {
-            settling -= 1;
-        }
+/// The rows of a chart that are likely to need whole layers, counted as they open.
+#[derive(Clone, Copy, Default)]
+pub(super) struct WideRows {
+    rows: usize,
+    // Those that end a stretch of single taps.
+    breaks: usize,
+    is_last: bool,
+}
+
+impl WideRows {
+    #[inline(always)]
+    pub(super) fn count(&mut self, is_wide: bool) {
+        self.count_block(u32::from(is_wide), 1);
     }
-    // Slack for charts with larger layers, which would otherwise regrow once.
-    nodes + nodes / 4
+
+    /// Counts up to 31 rows by a bit for each, the last one lowest.
+    #[inline(always)]
+    pub(super) const fn count_block(&mut self, wide: u32, len: usize) {
+        if wide != 0 {
+            let before = ((self.is_last as u32) << len | wide) >> 1;
+            self.rows += wide.count_ones() as usize;
+            self.breaks += (wide & !before).count_ones() as usize;
+        }
+        self.is_last = wide & 1 != 0;
+    }
+
+    /// Estimates how many nodes a chart takes apart from the words of single taps, by
+    /// typical numbers for a wide row and for the taps that settle after some and start a
+    /// run. Few charts in a hundred need more, and those regrow once.
+    pub(super) const fn estimate_nodes(&self, wide: usize, settling: usize) -> usize {
+        self.rows * wide + (1 + self.breaks) * settling
+    }
 }
 
 /// Lanes on each column, by half. Aligned so that none spans two cache lines.
 #[repr(align(64))]
-struct On([Words; SINGLE_COLS]);
-static ON: On = {
+pub(super) struct On(pub(super) [Words; SINGLE_COLS]);
+pub(super) static ON: On = {
     let mut on = [[0; TAP_LAYER]; SINGLE_COLS];
     let mut slot = 0;
     while slot < TAP_LAYER {
@@ -301,16 +340,19 @@ static ON: On = {
     On(on)
 };
 
-/// As `charge_footswitch` in the lanes of `on`, adding nothing in the others.
+/// Charges a footswitch in the lanes of `on` between the fixed costs and the sideswitch,
+/// adding nothing in the others. Fixed costs on switch edges are small whole numbers,
+/// because the replaced foot leaves no facing cost, so taking the sideswitch out again
+/// is exact.
 #[inline(always)]
-fn charge_lanes<V: Lanes>(costs: V, footswitch: f32, side: f32, on: V) -> V {
+pub(super) fn charge_lanes<V: Lanes>(costs: V, footswitch: f32, side: f32, on: V) -> V {
     let side = V::splat_cost(side).and(on);
     let footswitch = V::splat_cost(footswitch).and(on);
     costs.sub(side).add(footswitch).add(side)
 }
 
 // Right at the threshold a footswitch costs nothing, yet charging that would still round.
-const FOOTSWITCH_COSTS_FROM: f32 = SLOW_FOOTSWITCH_THRESHOLD.next_up();
+pub(super) const FOOTSWITCH_COSTS_FROM: f32 = SLOW_FOOTSWITCH_THRESHOLD.next_up();
 
 /// Costs by slot after a tap on `col` with the last one on `last`, and the tied edges as
 /// run words hold them. Constants and masks are kept out of registers for long, so that
@@ -332,10 +374,7 @@ fn solve_tap<V: Lanes>(
             same = charge_lanes(same, footswitch, tap.side, V::load(&ON.0[col]));
         }
     }
-    let mut same_step = tap.reach_last / elapsed;
-    if tap.repeats && elapsed.to_bits() < JACK_THRESHOLD.to_bits() {
-        same_step += quick_jack_cost(elapsed);
-    }
+    let same_step = tap.same_step(elapsed);
     let cross_step = V::quotients(&tap.reach, elapsed);
     let same_step = V::splat_cost(same_step);
     // Edges that cross end in the half they do not come from.
@@ -502,7 +541,7 @@ pub(super) fn backtrack_run(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        LayerLink, chosen_keys, dance_single_cache, parity_finish, parity_gen, row_new,
+        LayerLink, Row, chosen_keys, dance_single_cache, parity_finish, parity_gen, row_new,
     };
     use super::*;
 
