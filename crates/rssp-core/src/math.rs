@@ -166,10 +166,23 @@ pub const fn lrint_f32(v: f32) -> i32 {
     }
 }
 
+/// `lrint_f32` for values below 2^31 in magnitude, which compiles to vectors.
+#[inline(always)]
+pub(crate) const fn lrint_small(v: f32) -> i32 {
+    const BIAS: f64 = 6_755_399_441_055_744.0;
+    (v as f64 + BIAS).to_bits() as i32
+}
+
 /// Appends the fused `row * step + start` for each row of a measure, where `step`
 /// divides four beats evenly between the rows.
 #[inline(always)]
 pub(crate) fn push_row_beats(beats: &mut Vec<f32>, start: f32, step: f32, rows: usize) {
+    if rows.is_power_of_two() && rows <= 512 && (0.0..=130_000.0).contains(&start) {
+        // Steps down to 1/128 stay exact in f32 here, if the start is a whole beat.
+        debug_assert!(start.fract() == 0.0 && step * rows as f32 == 4.0);
+        beats.extend((0..rows as i32).map(|row| row as f32 * step + start));
+        return;
+    }
     // Within these limits the f64 sum is exact, so narrowing it rounds once, as
     // the fused operation does, without a libm call on targets lacking FMA.
     if rows <= 4096 && (0.0..=1_048_576.0).contains(&start) {
@@ -214,8 +227,20 @@ mod tests {
     #[test]
     fn row_beats_match_fused_steps() {
         let mut beats = Vec::new();
-        for rows in [1, 3, 4, 7, 12, 48, 192, 1_000, 4_095, 4_096, 4_097] {
-            for start in [0.0, 4.0, 1_020.0, 65_532.0, 1_048_576.0, 1_048_580.0, -4.0] {
+        for rows in [
+            1, 3, 4, 7, 12, 16, 48, 64, 192, 512, 1_000, 1_024, 4_095, 4_096, 4_097,
+        ] {
+            for start in [
+                0.0,
+                4.0,
+                1_020.0,
+                65_532.0,
+                129_996.0,
+                130_004.0,
+                1_048_576.0,
+                1_048_580.0,
+                -4.0,
+            ] {
                 let step = 4.0 / rows as f32;
                 beats.clear();
                 push_row_beats(&mut beats, start, step, rows);

@@ -1,11 +1,13 @@
 use std::sync::OnceLock;
 
 use crate::timing::{
-    BeatTimeCursorF32, FakeRowCursor, FixedTimingParts, ROWS_PER_BEAT, TimingData,
-    beat_to_note_row_f32, fakes as timing_fakes, fixed_timing_parts, get_time_for_beat_f32,
+    BeatTimeCursorF32, FakeRowCursor, ROWS_PER_BEAT, TimingData, beat_to_note_row_f32,
+    fakes as timing_fakes, fixed_timing_parts, get_time_for_beat_f32,
 };
 
+mod lanes;
 mod row_step;
+mod single_row;
 mod tap_list;
 mod tap_row;
 mod tap_run;
@@ -158,14 +160,6 @@ const fn row_map_new() -> RowStateMap {
         epoch: 1,
         mask: 0,
     }
-}
-
-fn row_map_with_capacity(expected: usize) -> RowStateMap {
-    let mut map = row_map_new();
-    let cap = row_map_cap(expected);
-    map.entries.resize(cap, RowMapEntry::default());
-    map.mask = cap - 1;
-    map
 }
 
 fn row_map_cap(expected: usize) -> usize {
@@ -517,9 +511,18 @@ const fn row_cost_ctx(row: &Row, layout: &StageLayout) -> RowCostCtx {
     }
 }
 
+/// Whether a time is at least `from` and below `end`, which are positive. As integers
+/// such floats keep their order, below NaN and anything negative, and their bounds take
+/// up no vector registers.
+#[inline(always)]
+const fn is_within(elapsed: f32, from: f32, end: f32) -> bool {
+    let bits = elapsed.to_bits();
+    from.to_bits() <= bits && bits < end.to_bits()
+}
+
 #[inline(always)]
 fn tap_footswitch_cost(elapsed: f32) -> f32 {
-    if (SLOW_FOOTSWITCH_THRESHOLD..SLOW_FOOTSWITCH_IGNORE).contains(&elapsed) {
+    if is_within(elapsed, SLOW_FOOTSWITCH_THRESHOLD, SLOW_FOOTSWITCH_IGNORE) {
         let scaled = elapsed - SLOW_FOOTSWITCH_THRESHOLD;
         (scaled / (SLOW_FOOTSWITCH_THRESHOLD + scaled)) * FOOTSWITCH_WEIGHT
     } else {
@@ -530,12 +533,16 @@ fn tap_footswitch_cost(elapsed: f32) -> f32 {
 #[inline(always)]
 fn tap_jack_cost(elapsed: f32) -> f32 {
     if elapsed < JACK_THRESHOLD {
-        let scaled = JACK_THRESHOLD - elapsed;
-        if scaled > 0.0 {
-            return (1.0 / scaled - 1.0 / JACK_THRESHOLD) * JACK_WEIGHT;
-        }
+        quick_jack_cost(elapsed)
+    } else {
+        0.0
     }
-    0.0
+}
+
+/// The cost of a jack below `JACK_THRESHOLD`.
+#[inline(always)]
+fn quick_jack_cost(elapsed: f32) -> f32 {
+    (1.0 / (JACK_THRESHOLD - elapsed) - 1.0 / JACK_THRESHOLD) * JACK_WEIGHT
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -583,6 +590,8 @@ const START_BASE4: StateBase4 = StateBase4 {
 const SINGLE_STATE_COUNT: usize = 1 << 12;
 // Covers the state bound of every row that places a foot.
 const SINGLE_WORK_CAP: usize = 192;
+// Layers of most double charts, whose first ones are too small to grow from.
+const DOUBLE_WORK_CAP: usize = 128;
 // Ways the unplaced feet can occupy the columns a row leaves open, by the number
 // of open columns: each open column holds one of as many feet, or none.
 const OPEN_COLUMN_STATES: [usize; SINGLE_COLS + 1] = [1, 2, 7, 34, 209];
@@ -768,6 +777,7 @@ struct StepParityGenerator {
     placements: &'static row_step::PlacementTable,
     facing_cost4: Option<&'static [f32; SINGLE_STATE_COUNT]>,
     spin_class4: Option<&'static [u8; SINGLE_STATE_COUNT]>,
+    single_table: Option<&'static single_row::SingleTable>,
     tap_edges: &'static [tap_list::TapEdges],
     tap_states: Option<&'static tap_row::TapStates>,
     tap_tech: &'static [u8],
@@ -787,7 +797,7 @@ struct StepParityGenerator {
     last_hold_end: f32,
 }
 
-fn parity_gen(cache: &'static LayoutCache, reserve_single: bool) -> StepParityGenerator {
+fn parity_gen(cache: &'static LayoutCache, reserve_work: bool) -> StepParityGenerator {
     let column_count = layout_cols(&cache.layout);
     let facing_cost4 = (column_count == 4).then(|| facing_cost4(&cache.layout));
     let spin_class4 = (column_count == 4).then(|| spin_class4(&cache.layout));
@@ -795,10 +805,13 @@ fn parity_gen(cache: &'static LayoutCache, reserve_single: bool) -> StepParityGe
         .zip(spin_class4)
         .map(|(facing, spin)| tap_row::tap_states(&cache.layout, facing, spin));
     let tap_table = tap_states.map(|states| tap_run::tap_table(&cache.layout, states));
-    let single_cap = if reserve_single && column_count == 4 {
-        SINGLE_WORK_CAP
-    } else {
-        0
+    let single_table = facing_cost4.zip(spin_class4).map(|(facing, spin)| {
+        single_row::single_table(&cache.layout, &cache.placements, facing, spin)
+    });
+    let work_cap = match column_count {
+        _ if !reserve_work => 0,
+        4 => SINGLE_WORK_CAP,
+        _ => DOUBLE_WORK_CAP,
     };
     StepParityGenerator {
         column_count,
@@ -806,6 +819,7 @@ fn parity_gen(cache: &'static LayoutCache, reserve_single: bool) -> StepParityGe
         placements: &cache.placements,
         facing_cost4,
         spin_class4,
+        single_table,
         tap_edges: &cache.tap_edges,
         tap_states,
         tap_tech: &cache.tap_tech,
@@ -813,13 +827,9 @@ fn parity_gen(cache: &'static LayoutCache, reserve_single: bool) -> StepParityGe
         single_nodes: Vec::new(),
         double_nodes: Vec::new(),
         rows: Vec::new(),
-        prev_links: Vec::with_capacity(single_cap),
-        next_links: Vec::with_capacity(single_cap),
-        state_map: if single_cap == 0 {
-            row_map_new()
-        } else {
-            row_map_with_capacity(single_cap)
-        },
+        prev_links: Vec::with_capacity(work_cap),
+        next_links: Vec::with_capacity(work_cap),
+        state_map: row_map_new(),
         active_hold_ends: [HOLD_END_NONE; MAX_COLUMNS],
         last_hold_end: HOLD_END_NONE,
     }
@@ -937,6 +947,9 @@ const fn word_columns(word: u64) -> u8 {
     tap_columns((((word & 0x7f7f_7f7f_7f7f_7f7f) + 0x7f7f_7f7f_7f7f_7f7f) | word) >> 7 & TAP_WORD)
 }
 
+// Room for the holds of charts that follow one with few.
+const MIN_HOLD_ENDS: usize = 128;
+
 /// Lists the end beat of every hold head in row and column order, or
 /// `HOLD_END_NONE` for heads that never end.
 fn fill_hold_ends<const LANES: usize>(
@@ -947,7 +960,8 @@ fn fill_hold_ends<const LANES: usize>(
     out.clear();
     if out.capacity() == 0 {
         let notes = rows.as_flattened().iter();
-        out.reserve(notes.filter(|&&ch| matches!(ch, b'2' | b'4')).count());
+        let heads = notes.filter(|&&ch| matches!(ch, b'2' | b'4')).count();
+        out.reserve_exact(heads.max(MIN_HOLD_ENDS));
     }
     let mut open = 0u8;
     let mut heads = [(0usize, 0i32, 0.0f32); MAX_COLUMNS];
@@ -983,29 +997,171 @@ fn fill_hold_ends<const LANES: usize>(
     }
 }
 
+// How many rows are read together, and appended together if all are taps.
+const ROW_BLOCK: usize = 16;
+// Blocks with fewer filled rows than this get their seconds one row at a time.
+const MIN_TIMED_ROWS: u32 = 4;
+// Below this beat, note rows survive the way to beats and back.
+const MAX_TIMED_BEAT: f32 = 65_536.0;
+
+/// Whether the beats ascend within the range `row_quantized` can do side by side.
+#[inline(always)]
+fn can_time_block(beats: &[f32]) -> bool {
+    let (Some(&first), Some(&last)) = (beats.first(), beats.last()) else {
+        return false;
+    };
+    let ascending = |pair: (&f32, &f32)| pair.0 <= pair.1;
+    first >= 0.0
+        && last < MAX_TIMED_BEAT
+        && beats
+            .iter()
+            .zip(&beats[1..])
+            .fold(true, |all, pair| all & ascending(pair))
+}
+
+/// The words of a block of rows, with quantized beats and seconds for those filled.
+struct RowBlock {
+    words: [u64; ROW_BLOCK],
+    // A bit for each row that is not blank.
+    filled: u32,
+    is_taps: bool,
+    rows: [i32; ROW_BLOCK],
+    beats: [f32; ROW_BLOCK],
+    seconds: [f32; ROW_BLOCK],
+}
+
+const fn row_block_new() -> RowBlock {
+    RowBlock {
+        words: [0; ROW_BLOCK],
+        filled: 0,
+        is_taps: true,
+        rows: [0; ROW_BLOCK],
+        beats: [0.0; ROW_BLOCK],
+        seconds: [0.0; ROW_BLOCK],
+    }
+}
+
+/// The lowest bit of a mask that is not empty, which it is taken out of.
+#[inline(always)]
+const fn take_row(filled: &mut u32) -> usize {
+    let index = filled.trailing_zeros() as usize % ROW_BLOCK;
+    *filled &= *filled - 1;
+    index
+}
+
+impl RowBlock {
+    #[inline(always)]
+    fn read<const LANES: usize>(&mut self, rows: &[[u8; LANES]]) {
+        let mut filled = 0;
+        let mut any = 0;
+        for (index, (word, row)) in self.words.iter_mut().zip(rows).enumerate() {
+            *word = row_word(row);
+            any |= *word;
+            filled |= u32::from(*word != 0) << index;
+        }
+        self.filled = filled;
+        self.is_taps = is_tap_word(any);
+    }
+
+    /// Does what `time_row` does for all filled rows together, unless there are too few
+    /// for that to pay or the beats do not ascend. Returns whether it did.
+    #[inline(always)]
+    fn time_all(&mut self, cursor: &mut BeatTimeCursorF32<'_>, beats: &[f32]) -> bool {
+        if self.filled.count_ones() < MIN_TIMED_ROWS || !can_time_block(beats) {
+            return false;
+        }
+        for (row, &beat) in self.rows.iter_mut().zip(beats) {
+            *row = crate::math::lrint_small(beat * ROWS_PER_BEAT as f32);
+        }
+        for (beat, &row) in self.beats.iter_mut().zip(&self.rows) {
+            *beat = row as f32 / ROWS_PER_BEAT as f32;
+        }
+        let is_blank = |index: usize| self.filled >> index & 1 == 0;
+        let (rows, seconds) = (&self.rows[..beats.len()], &mut self.seconds[..beats.len()]);
+        cursor.times_for_rows(rows, seconds, is_blank);
+        true
+    }
+
+    /// Quantizes the beat of a row and finds its second.
+    #[inline(always)]
+    fn time_row(&mut self, cursor: &mut BeatTimeCursorF32<'_>, index: usize, beat: f32) {
+        let (row, beat) = row_quantized(beat);
+        self.rows[index] = row;
+        self.beats[index] = beat;
+        self.seconds[index] = cursor.time_for_row(row, beat) as f32;
+    }
+
+    /// Appends a row for each that is filled in a block of taps. Returns whether each
+    /// is at a valid second other than that of the row before, `last_second` for the
+    /// first.
+    #[inline(always)]
+    fn extend_taps(&self, out: &mut Vec<Row>, last_second: &mut f32) -> bool {
+        let mut filled = self.filled;
+        let mut opens = true;
+        out.extend((0..filled.count_ones()).map(|_| {
+            let index = take_row(&mut filled);
+            let second = self.seconds[index];
+            opens &= second != *last_second && second != CLM_SECOND_INVALID;
+            *last_second = second;
+            tap_row(self.words[index], second, self.beats[index])
+        }));
+        opens
+    }
+}
+
 /// Builds the rows of a chart with one constant tempo and nothing but taps, or
 /// clears them and returns false for any other note.
 fn parity_create_tap_rows_fixed<const LANES: usize>(
     g: &mut StepParityGenerator,
     rows: &[[u8; LANES]],
     row_to_beat: &[f32],
-    fixed: FixedTimingParts,
+    timing: &TimingData,
 ) -> bool {
-    for (idx, row) in rows.iter().enumerate() {
-        let word = row_word(row);
-        if !is_tap_word(word) {
+    let mut cursor = BeatTimeCursorF32::new(timing);
+    let mut block = row_block_new();
+    let row_to_beat = &row_to_beat[..rows.len()];
+    for (rows, beats) in rows.chunks(ROW_BLOCK).zip(row_to_beat.chunks(ROW_BLOCK)) {
+        block.read(rows);
+        if !block.is_taps {
             g.rows.clear();
             return false;
         }
-        if word == 0 {
+        if block.time_all(&mut cursor, beats) {
+            block.extend_taps(&mut g.rows, &mut 0.0);
             continue;
         }
-
-        let (row_i32, beat) = row_quantized(row_to_beat[idx]);
-        g.rows
-            .push(tap_row(word, fixed_row_time(fixed, row_i32), beat));
+        let mut filled = block.filled;
+        while filled != 0 {
+            let at = take_row(&mut filled);
+            block.time_row(&mut cursor, at, beats[at]);
+            let row = tap_row(block.words[at], block.seconds[at], block.beats[at]);
+            g.rows.push(row);
+        }
     }
     true
+}
+
+/// Appends a block of taps whose rows open a row each, if closing the rows before
+/// them changes nothing. Returns whether it did. The beats must ascend.
+#[inline(always)]
+fn push_tap_block(g: &mut StepParityGenerator, build: &mut RowBuild, block: &RowBlock) -> bool {
+    let len = g.rows.len();
+    let Some(open) = g.rows.last() else {
+        return false;
+    };
+    let has_mines = build.mine_mask | build.mine_i32_mask | build.fake_mine_mask != 0;
+    let in_hold = build.has_hold_ends || g.last_hold_end >= open.beat.min(block.beats[0]);
+    if has_mines || in_hold || build.last_second == CLM_SECOND_INVALID {
+        return false;
+    }
+    let mut last_second = build.last_second;
+    let opens = block.extend_taps(&mut g.rows, &mut last_second);
+    if opens {
+        build.last_second = last_second;
+    } else {
+        g.rows.truncate(len);
+    }
+    opens
 }
 
 /// Builds the rows of any chart. Every hold head takes the next of `hold_ends`,
@@ -1020,67 +1176,77 @@ fn parity_create_timed_rows<const LANES: usize>(
     let mut build = row_build_new();
     let mut hold_ends = hold_ends.iter();
     let has_fakes = !timing_fakes(timing).is_empty();
-    let fixed = fixed_timing_parts(timing);
     let mut time_cursor = BeatTimeCursorF32::new(timing);
     let mut fake_cursor = FakeRowCursor::new(timing);
+    let mut block = row_block_new();
+    let row_to_beat = &row_to_beat[..rows.len()];
 
-    for (idx, row) in rows.iter().enumerate() {
-        let word = row_word(row);
-        if word == 0 {
+    for (rows, beats) in rows.chunks(ROW_BLOCK).zip(row_to_beat.chunks(ROW_BLOCK)) {
+        block.read(rows);
+        let is_timed = block.time_all(&mut time_cursor, beats);
+        if is_timed && block.is_taps && !has_fakes && push_tap_block(g, &mut build, &block) {
             continue;
         }
-        let (row_i32, beat) = row_quantized(row_to_beat[idx]);
-        let second = time_for_parity_row(&mut time_cursor, fixed, row_i32, beat);
-        let row_fake = has_fakes && fake_cursor.is_fake(row_i32);
-        if is_tap_word(word) {
-            if !row_fake {
-                push_taps(g, &mut build, word, second, beat);
+        let mut filled = block.filled;
+        while filled != 0 {
+            let at = take_row(&mut filled);
+            if !is_timed {
+                block.time_row(&mut time_cursor, at, beats[at]);
             }
-            continue;
-        }
-
-        let mut mask = word_columns(word);
-        while mask != 0 {
-            let c = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let hold_end = match row[c] {
-                b'1' | b'L' => HOLD_END_NONE,
-                b'2' | b'4' => match hold_ends.next() {
-                    Some(&end) if end != HOLD_END_NONE => end,
-                    _ => continue,
-                },
-                b'M' => {
-                    push_mine(g, &mut build, c, second, row_fake);
-                    continue;
-                }
-                _ => continue,
-            };
-            if !row_fake {
-                open_row(g, &mut build, second, beat);
-                push_note(g, &mut build, c, hold_end, row[c] != b'L');
-            }
+            let is_fake = has_fakes && fake_cursor.is_fake(block.rows[at]);
+            let (word, time) = (block.words[at], (block.seconds[at], block.beats[at]));
+            push_row(
+                g,
+                &mut build,
+                &rows[at],
+                word,
+                &mut hold_ends,
+                time,
+                is_fake,
+            );
         }
     }
     close_row(g, &mut build);
 }
 
+/// Adds the notes of one row of text.
 #[inline(always)]
-fn time_for_parity_row(
-    time_cursor: &mut BeatTimeCursorF32<'_>,
-    fixed: Option<FixedTimingParts>,
-    row: i32,
-    beat: f32,
-) -> f32 {
-    fixed.map_or_else(
-        || time_cursor.time_for_beat(f64::from(beat)) as f32,
-        |parts| fixed_row_time(parts, row),
-    )
-}
-
-#[inline(always)]
-fn fixed_row_time(parts: FixedTimingParts, row: i32) -> f32 {
-    let (start, bps, global_offset) = parts;
-    (f64::from(start + (row as f32 / ROWS_PER_BEAT as f32) / bps) - global_offset) as f32
+fn push_row<const LANES: usize>(
+    g: &mut StepParityGenerator,
+    build: &mut RowBuild,
+    row: &[u8; LANES],
+    word: u64,
+    hold_ends: &mut std::slice::Iter<'_, f32>,
+    (second, beat): (f32, f32),
+    row_fake: bool,
+) {
+    if is_tap_word(word) {
+        if !row_fake {
+            push_taps(g, build, word, second, beat);
+        }
+        return;
+    }
+    let mut mask = word_columns(word);
+    while mask != 0 {
+        let c = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let hold_end = match row[c] {
+            b'1' | b'L' => HOLD_END_NONE,
+            b'2' | b'4' => match hold_ends.next() {
+                Some(&end) if end != HOLD_END_NONE => end,
+                _ => continue,
+            },
+            b'M' => {
+                push_mine(g, build, c, second, row_fake);
+                continue;
+            }
+            _ => continue,
+        };
+        if !row_fake {
+            open_row(g, build, second, beat);
+            push_note(g, build, c, hold_end, row[c] != b'L');
+        }
+    }
 }
 
 fn rows_have_holds<const LANES: usize>(rows: &[[u8; LANES]], cols: usize) -> bool {
@@ -1112,14 +1278,14 @@ fn parity_analyze_sparse<const LANES: usize>(
     let is_filled = |row: &[u8; LANES]| u32::from(*row != [b'0'; LANES]);
     let filled = rows.iter().map(is_filled).sum::<u32>();
     g.rows.reserve(filled as usize);
-    let fixed = if has_holds {
+    let is_fixed = if has_holds {
         fill_hold_ends(rows, row_to_beat, hold_ends);
-        None
+        false
     } else {
         hold_ends.clear();
-        fixed_timing_parts(timing).filter(|_| timing_fakes(timing).is_empty())
+        fixed_timing_parts(timing).is_some() && timing_fakes(timing).is_empty()
     };
-    if !fixed.is_some_and(|fixed| parity_create_tap_rows_fixed(g, rows, row_to_beat, fixed)) {
+    if !is_fixed || !parity_create_tap_rows_fixed(g, rows, row_to_beat, timing) {
         parity_create_timed_rows(g, hold_ends, rows, row_to_beat, timing);
     }
     parity_reserve(g);
@@ -1353,6 +1519,7 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
 
     let mut prev_second = g.rows.first().map_or(-1.0, |r| r.second - 1.0);
     let mut steps = row_step::RowSteps::default();
+    let mut singles = single_row::SingleRows::default();
     let mut i = 0;
 
     while i < g.rows.len() {
@@ -1382,26 +1549,40 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
         };
         let next_start = parity_node_len::<COLS>(g);
         g.next_links.clear();
-        row_map_reset::<COLS, true>(&mut g.state_map, layer_estimate);
         g.next_links.reserve(layer_estimate);
 
-        let solve = if row_ctx.has_hold || row_ctx.mine_mask != 0 {
-            row_step::solve_row::<COLS, false>
-        } else {
-            row_step::solve_row::<COLS, true>
-        };
-        solve(
-            g,
-            &mut steps,
-            placements,
-            prev_start,
-            start_id,
-            next_start,
-            &row,
-            row_ctx,
-            elapsed,
-            prev_row_has_live_hold,
-        );
+        let solved = COLS == 4
+            && single_row::solve_row(
+                g,
+                &mut singles,
+                single_row::Step {
+                    row: &row,
+                    prev_start,
+                    is_start: prev_start == start_id,
+                    elapsed,
+                    after_live_hold: prev_row_has_live_hold,
+                },
+            );
+        if !solved {
+            row_map_reset::<COLS, true>(&mut g.state_map, layer_estimate);
+            let solve = if row_ctx.has_hold || row_ctx.mine_mask != 0 {
+                row_step::solve_row::<COLS, false>
+            } else {
+                row_step::solve_row::<COLS, true>
+            };
+            solve(
+                g,
+                &mut steps,
+                placements,
+                prev_start,
+                start_id,
+                next_start,
+                &row,
+                row_ctx,
+                elapsed,
+                prev_row_has_live_hold,
+            );
+        }
 
         if COLS == 4 {
             assert!(

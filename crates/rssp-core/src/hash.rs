@@ -315,7 +315,103 @@ fn sha1_compress_bmi(state: &mut [u32; 5], blocks: &[[u8; 64]]) {
     }
 }
 
+/// The rounds on the SHA extensions, which run four of them per instruction.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sha_ni {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86 as simd;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64 as simd;
+
+    use simd::{
+        __m128i, _mm_add_epi32, _mm_extract_epi32, _mm_loadu_si128, _mm_set_epi8, _mm_set_epi32,
+        _mm_sha1msg1_epu32, _mm_sha1msg2_epu32, _mm_sha1nexte_epu32, _mm_sha1rnds4_epu32,
+        _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_storeu_si128, _mm_xor_si128,
+    };
+
+    pub fn is_available() -> bool {
+        is_x86_feature_detected!("sha")
+            && is_x86_feature_detected!("ssse3")
+            && is_x86_feature_detected!("sse4.1")
+    }
+
+    #[target_feature(enable = "sha,ssse3,sse4.1")]
+    pub fn compress(state: &mut [u32; 5], blocks: &[[u8; 64]]) {
+        // Message words and the state both keep their first word highest.
+        let order = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        // SAFETY: the state holds one unaligned vector and its last word.
+        let words = unsafe { _mm_loadu_si128(state.as_ptr().cast()) };
+        let mut abcd = _mm_shuffle_epi32::<0b00_01_10_11>(words);
+        let mut e = _mm_set_epi32(state[4].cast_signed(), 0, 0, 0);
+
+        for block in blocks {
+            let (abcd_in, e_in) = (abcd, e);
+            let mut w: [__m128i; 4] = std::array::from_fn(|i| {
+                // SAFETY: the block holds four unaligned vectors.
+                let words = unsafe { _mm_loadu_si128(block.as_ptr().add(16 * i).cast()) };
+                _mm_shuffle_epi8(words, order)
+            });
+            // Four rounds take the state before them, whose first word is the
+            // next fifth one, and their words.
+            let mut before = abcd;
+            abcd = _mm_sha1rnds4_epu32::<0>(abcd, _mm_add_epi32(e, w[0]));
+            macro_rules! rounds4 {
+                ($kind:literal, $words:expr) => {
+                    let words = _mm_sha1nexte_epu32(before, $words);
+                    before = abcd;
+                    abcd = _mm_sha1rnds4_epu32::<$kind>(abcd, words);
+                };
+            }
+            // Replaces the oldest words with those that follow the latest.
+            macro_rules! next_words {
+                ($i:literal) => {{
+                    let mixed = _mm_sha1msg1_epu32(w[$i], w[($i + 1) % 4]);
+                    let mixed = _mm_xor_si128(mixed, w[($i + 2) % 4]);
+                    w[$i] = _mm_sha1msg2_epu32(mixed, w[($i + 3) % 4]);
+                    w[$i]
+                }};
+            }
+            rounds4!(0, w[1]);
+            rounds4!(0, w[2]);
+            rounds4!(0, w[3]);
+            rounds4!(0, next_words!(0));
+
+            rounds4!(1, next_words!(1));
+            rounds4!(1, next_words!(2));
+            rounds4!(1, next_words!(3));
+            rounds4!(1, next_words!(0));
+            rounds4!(1, next_words!(1));
+
+            rounds4!(2, next_words!(2));
+            rounds4!(2, next_words!(3));
+            rounds4!(2, next_words!(0));
+            rounds4!(2, next_words!(1));
+            rounds4!(2, next_words!(2));
+
+            rounds4!(3, next_words!(3));
+            rounds4!(3, next_words!(0));
+            rounds4!(3, next_words!(1));
+            rounds4!(3, next_words!(2));
+            rounds4!(3, next_words!(3));
+
+            abcd = _mm_add_epi32(abcd, abcd_in);
+            e = _mm_sha1nexte_epu32(before, e_in);
+        }
+
+        let words = _mm_shuffle_epi32::<0b00_01_10_11>(abcd);
+        // SAFETY: as above.
+        unsafe { _mm_storeu_si128(state.as_mut_ptr().cast(), words) };
+        state[4] = _mm_extract_epi32::<3>(e).cast_unsigned();
+    }
+}
+
 fn sha1_compress(state: &mut [u32; 5], blocks: &[[u8; 64]]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if sha_ni::is_available() {
+        // SAFETY: the features this function needs were just detected.
+        unsafe { sha_ni::compress(state, blocks) };
+        return;
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if is_x86_feature_detected!("avx")
         && is_x86_feature_detected!("bmi1")

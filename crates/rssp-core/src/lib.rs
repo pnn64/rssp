@@ -22,6 +22,7 @@ pub mod parse;
 pub mod patterns;
 #[doc(hidden)]
 pub mod routine;
+mod row_masks;
 #[doc(hidden)]
 pub mod scan;
 pub mod stats;

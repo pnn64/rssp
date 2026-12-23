@@ -20,7 +20,7 @@ use super::{
 
 // Four feet over at least four columns allow at most 4! placements.
 const MAX_PLACEMENTS: usize = 24;
-const MAX_PLACED: usize = NUM_FEET - 1;
+pub(super) const MAX_PLACED: usize = NUM_FEET - 1;
 // Column fields of a packed state key, and the lowest bit of each.
 const COLUMN_BITS: u32 = 0x00ff_ffff;
 const FIELD_ONES: u32 = 0o1111_1111;
@@ -33,7 +33,7 @@ pub(super) const fn spot(foot: usize, column: usize) -> u32 {
 }
 
 /// The same columns under every foot of the mask.
-const fn spots(feet: u8, columns: u8) -> u32 {
+pub(super) const fn spots(feet: u8, columns: u8) -> u32 {
     let feet = feet as u32;
     let bytes = feet & 1 | (feet & 2) << 7 | (feet & 4) << 14 | (feet & 8) << 21;
     bytes * columns as u32
@@ -50,17 +50,17 @@ const fn spot_feet(spots: u32) -> u8 {
 #[derive(Clone, Copy)]
 pub(super) struct Placement {
     // Placed feet in their key columns, and the key bits of those columns.
-    key: u32,
-    fields: u32,
-    spots: u32,
+    pub(super) key: u32,
+    pub(super) fields: u32,
+    pub(super) spots: u32,
     // Column of each foot, as in `State::where_the_feet_are`.
-    hit: [i8; NUM_FEET],
+    pub(super) hit: [i8; NUM_FEET],
     // Placed feet in order. Placements of one mask place equally many.
-    placed: [u8; MAX_PLACED],
-    feet: u8,
-    left_cols: u8,
-    right_cols: u8,
-    twisted: f32,
+    pub(super) placed: [u8; MAX_PLACED],
+    pub(super) feet: u8,
+    pub(super) left_cols: u8,
+    pub(super) right_cols: u8,
+    pub(super) twisted: f32,
 }
 
 pub(super) struct PlacementTable {
@@ -130,7 +130,7 @@ pub(super) fn placement_table(layout: &StageLayout) -> PlacementTable {
 }
 
 impl PlacementTable {
-    fn get(&self, mask: u8) -> &[Placement] {
+    pub(super) fn get(&self, mask: u8) -> &[Placement] {
         let (start, end) = self.ranges[usize::from(mask)];
         &self.values[usize::from(start)..usize::from(end)]
     }
@@ -228,7 +228,7 @@ impl RowSteps {
     }
 }
 
-const fn on_one_side(feet: u8) -> bool {
+pub(super) const fn on_one_side(feet: u8) -> bool {
     (feet & LEFT_FOOT_MASK != 0) != (feet & RIGHT_FOOT_MASK != 0)
 }
 
@@ -402,7 +402,7 @@ fn initial_new<const COLS: usize>(
 
 // The weight, or zero, without a branch.
 #[inline(always)]
-const fn weigh(applies: bool, weight: f32) -> f32 {
+pub(super) const fn weigh(applies: bool, weight: f32) -> f32 {
     f32::from_bits(weight.to_bits() & (applies as u32).wrapping_neg())
 }
 

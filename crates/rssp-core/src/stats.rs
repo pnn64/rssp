@@ -1,4 +1,5 @@
 use crate::routine::RoutineChart;
+use crate::row_masks::{MASK_ROWS, row_totals, tap_mask4, tap_mask8, tap_masks};
 use crate::scan::find_any;
 use crate::timing::{
     JudgableRowCursor, TimingData, beat_to_note_row, beat_to_note_row_f32, has_nonjudgable_rows,
@@ -312,32 +313,29 @@ const fn bump_dir(stats: &mut ArrowStats, col: usize) {
     }
 }
 
-#[inline(always)]
-fn tap_mask4(line: &[u8]) -> Option<u8> {
-    let a = line[0].wrapping_sub(b'0');
-    let b = line[1].wrapping_sub(b'0');
-    let c = line[2].wrapping_sub(b'0');
-    let d = line[3].wrapping_sub(b'0');
-    ((a | b | c | d) <= 1).then_some(a | (b << 1) | (c << 2) | (d << 3))
-}
-
-#[inline(always)]
-fn tap_mask8(line: &[u8]) -> Option<u8> {
-    let lo = tap_mask4(line)?;
-    let hi = tap_mask4(&line[4..])?;
-    Some(lo | (hi << 4))
-}
-
 // Plain tap rows are already in output form. They cannot contain comments,
 // measure boundaries or keysound indices. Leave all other rows to next_line.
 fn next_taps<const L: usize>(data: &[u8], offset: &mut usize) -> Option<u8> {
-    let row = data.get(*offset..)?.first_chunk::<5>()?;
-    if L != 4 || row[4] != b'\n' {
+    let &[a, b, c, d, end] = data.get(*offset..)?.first_chunk::<5>()?;
+    if L != 4 || end != b'\n' {
         return None;
     }
-    let mask = tap_mask4(row)?;
+    let mask = tap_mask4([a, b, c, d])?;
     *offset += 5;
     Some(mask)
+}
+
+// Whether all cells lie between `0` and `7`, as those of most rows do. Only looks at
+// rows that fit an integer.
+#[inline(always)]
+fn are_digits<const L: usize>(row: &[u8; L]) -> bool {
+    match (L, row.first_chunk::<4>(), row.first_chunk::<8>()) {
+        (4, Some(row), _) => u32::from_le_bytes(*row) & 0xf8f8_f8f8 == 0x3030_3030,
+        (8, _, Some(row)) => {
+            u64::from_le_bytes(*row) & 0xf8f8_f8f8_f8f8_f8f8 == 0x3030_3030_3030_3030
+        }
+        _ => false,
+    }
 }
 
 // Most rows hold just their cells and a line end. Without whitespace, delimiters,
@@ -353,7 +351,7 @@ fn next_cells<'a, const L: usize>(data: &'a [u8], offset: &mut usize) -> Option<
         _ => return None,
     };
     let is_cell = |ch: u8| (ch >= b'0') & (ch != b';') & (ch != b'[');
-    if !row.iter().fold(true, |plain, &ch| plain & is_cell(ch)) {
+    if !are_digits(row) && !row.iter().fold(true, |plain, &ch| plain & is_cell(ch)) {
         return None;
     }
     *offset += L + line_end;
@@ -605,6 +603,30 @@ impl<const L: usize> RowCounter<L> {
         }
     }
 
+    /// Counts up to `MASK_ROWS` rows at once if they are plain taps outside holds.
+    /// Returns how many have notes and the last of those.
+    #[inline(always)]
+    fn count_taps(&mut self, rows: &[[u8; L]]) -> Option<(usize, Option<usize>)> {
+        if L != 4 || self.in_hold {
+            return None;
+        }
+        let (rows, []) = rows.as_flattened().as_chunks::<4>() else {
+            return None;
+        };
+        let totals = row_totals(tap_masks(rows)?);
+        let [left, down, up, right] = totals.by_lane;
+        let stats = &mut self.stats;
+        stats.total_arrows += left + down + up + right;
+        stats.left += left;
+        stats.down += down;
+        stats.up += up;
+        stats.right += right;
+        stats.total_steps += totals.steps;
+        stats.jumps += totals.jumps;
+        stats.hands += totals.hands;
+        Some((totals.steps as usize, totals.last_step))
+    }
+
     fn count_held_taps(&mut self, mask: u8) {
         if mask == 0 {
             return;
@@ -787,8 +809,8 @@ impl<const L: usize> RowCounter<L> {
 #[inline(always)]
 fn tap_line_mask<const L: usize>(line: &[u8; L]) -> Option<u8> {
     match L {
-        4 => tap_mask4(line),
-        8 => tap_mask8(line),
+        4 => tap_mask4(*line.first_chunk()?),
+        8 => tap_mask8(*line.first_chunk()?),
         _ => None,
     }
 }
@@ -993,11 +1015,19 @@ fn finalize_measure<const L: usize, const NOTES: bool>(
     append_row_beats(&mut out.beats, measure, kept);
 
     let (mut density, mut last_object) = (0, None);
-    for (index, row) in rows.iter().enumerate() {
-        let count = counter.count::<NOTES>(row, chart_notes);
-        density += usize::from(count.density);
-        if count.object {
-            last_object = Some(index);
+    for (block, rows) in rows.chunks(MASK_ROWS).enumerate() {
+        let start = block * MASK_ROWS;
+        if !NOTES && let Some((steps, last_step)) = counter.count_taps(rows) {
+            density += steps;
+            last_object = last_step.map(|row| start + row).or(last_object);
+            continue;
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let count = counter.count::<NOTES>(row, chart_notes);
+            density += usize::from(count.density);
+            if count.object {
+                last_object = Some(start + index);
+            }
         }
     }
     if let Some(row) = last_object {
@@ -1013,6 +1043,11 @@ fn finalize_measure<const L: usize, const NOTES: bool>(
     kept
 }
 
+// The most rows that chart text can hold.
+const fn text_rows<const L: usize>(len: usize) -> usize {
+    len / (L + 1)
+}
+
 // Parser state machine: minimized measures stay in the typed-row output itself,
 // so typed analysis needs no separate measure allocation or row copy.
 fn minimize_text<const L: usize, const NOTES: bool>(
@@ -1021,7 +1056,7 @@ fn minimize_text<const L: usize, const NOTES: bool>(
     counter: &mut RowCounter<L>,
     chart_notes: &mut ChartNotesScratch,
 ) -> Minimized {
-    let capacity = data.len() / (L + 1);
+    let capacity = text_rows::<L>(data.len());
     rows.reserve(capacity);
     let mut out = Minimized {
         text: Vec::with_capacity(data.len()),
@@ -1477,6 +1512,14 @@ impl<const L: usize> TypedRowsScratch<L> {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.is_judged = false;
+    }
+
+    /// Makes room for the rows of chart text up to this long, so that a file's longer
+    /// charts need not grow the buffer one by one.
+    #[doc(hidden)]
+    pub fn reserve_for_text(&mut self, len: usize) {
+        self.rows.clear();
+        self.rows.reserve_exact(text_rows::<L>(len));
     }
 
     /// Capacity of the retained typed-row output buffer.

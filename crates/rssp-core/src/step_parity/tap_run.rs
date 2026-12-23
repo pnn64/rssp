@@ -5,46 +5,51 @@
 // unplaced. Tapping again always yields another such layer, and which states
 // merge depends only on the previous and tapped columns.
 //
-// Inside a run, states live in fixed slots: `foot * 4 + lane`, where lanes 0..=2
-// are the other foot's possible columns in ascending order and lane 3 means it
-// is unplaced. The general loop breaks equal-cost ties by insertion order, so
-// each reachable order is a numbered shape that ranks the slots.
+// Inside a run, states live in fixed slots: `foot * 4 + other`, where `other` is
+// the other foot's column, or the tapped column if that foot is unplaced. A foot
+// that stays behind then keeps its slot, so a row only rewrites the slots of the
+// previous and the tapped column. The general loop breaks equal-cost ties by
+// insertion order, so each reachable order is a numbered shape that ranks the
+// slots.
 //
-// Slots have fixed predecessors except where edges merge, so a solved row needs
-// one arena word holding the winners of its four merges instead of eight nodes.
-// A run ends with its last layer written out as nodes for the general loop.
+// Slots have fixed predecessors except where edges merge. A solved row therefore
+// needs one arena word instead of eight nodes: the edges that tie for the lowest
+// cost of each merge, and the shape to rank them by, which only the rows of the
+// chosen path need. A run ends with its last layer written out as nodes for the
+// general loop.
 //
 // Cache contract: process lifetime, shared by all threads through a OnceLock and
 // immutable once built. Creating parity scratch warms it without allocating.
 // Capacity is fixed at TAP_SHAPES orders (under 4 KiB inline). Layers outside
 // the set use the slower loops, so lookups never insert, evict, or allocate, and
 // every row does the same bounded amount of work.
-use super::tap_list::{charge_footswitch, continues_run, is_plain_tap, rank_cost, ranked_cost};
+use super::lanes::{self, LANES, Lanes, Words};
+use super::tap_list::{is_plain_tap, solvable_gap};
 use super::tap_row::{FOOT_SLOTS, TapStates};
 use super::{
-    FOOT_MASKS, Row, SIDESWITCH_WEIGHT, SINGLE_COLS, SINGLE_PRED_SHIFT, StageLayout,
-    StepParityGenerator, TAP_FEET, foot_idx, layout_movement_cost, tap_footswitch_cost,
-    tap_jack_cost,
+    FOOT_MASKS, JACK_THRESHOLD, Row, SIDESWITCH_WEIGHT, SINGLE_COLS, SINGLE_PRED_SHIFT,
+    SLOW_FOOTSWITCH_IGNORE, SLOW_FOOTSWITCH_THRESHOLD, StageLayout, StepParityGenerator, TAP_FEET,
+    foot_idx, is_within, layout_movement_cost, quick_jack_cost, tap_footswitch_cost,
 };
 use std::sync::OnceLock;
 
-pub(super) const TAP_LAYER: usize = 8;
-const LANES: usize = 4;
-const UNPLACED: usize = 3;
+// One slot per lane.
+pub(super) const TAP_LAYER: usize = 2 * SINGLE_COLS;
+const _: () = assert!(TAP_LAYER == LANES);
 const TAP_SHAPES: usize = 132;
 // Every layer reachable from the seeds, including the short ones before a run.
 const SEEN_LAYERS: usize = 258;
 
-// The columns other than `col` in lane order, then `col` for the unplaced lane.
-const LANE_COLS: [[u8; LANES]; SINGLE_COLS] =
-    [[1, 2, 3, 0], [0, 2, 3, 1], [0, 1, 3, 2], [0, 1, 2, 3]];
-
 // Written-out run layers keep their rank and slot in the predecessor field,
 // above every distance the general loop can store.
 pub(super) const RUN_EXIT: u32 = 0xfc0;
-// Run words hold two 3-bit winners per foot, then the entry shape plus one.
-const FOOT_BITS: usize = 6;
-const ENTRY_SHIFT: usize = 2 * FOOT_BITS;
+// Run words hold the edges that tie for the lowest cost of a merge, by the foot that
+// taps and the column of the slot they leave: those from the slots of the other foot,
+// then those from its own.
+const SAME_SHIFT: usize = TAP_LAYER;
+// Above them is the shape of the layer before, and whether that begins the run.
+const SHAPE_SHIFT: usize = 2 * TAP_LAYER;
+const RUN_ENTRY: u32 = 1 << 24;
 
 // Typical layer costs behind the arena estimate: a row outside a run, and the
 // taps after it that return to a run plus the layer written when the run ends.
@@ -52,25 +57,23 @@ const GENERAL_NODES: usize = 12;
 const SETTLE_ROWS: usize = 4;
 const SETTLE_NODES: usize = 5 * TAP_LAYER;
 
-type FootLanes = [[f32; LANES]; 2];
-
-// One tap on `col` from a layer whose last tap was on `last`.
+// One tap on a column from a layer whose last tap was on a given one.
 #[derive(Clone, Copy)]
 #[repr(C, align(32))]
 struct TapMove {
-    // Fixed costs by resting foot and lane, for tapping with the other foot
-    // (`cross`) or with the foot that tapped last (`same`).
-    cross: FootLanes,
-    same: FootLanes,
-    // Undivided movement costs from the three lane columns, then from `last`.
-    reach: [f32; LANES],
-    // Source slot of every unmerged result slot.
-    source: [u8; TAP_LAYER],
-    // Lane in the result where `last` sits; UNPLACED when the column repeats.
-    last_lane: u8,
-    // Lane whose column is tapped; UNPLACED when the column repeats.
-    tapped_lane: u8,
+    // Fixed costs by source slot, for tapping with the other foot (`cross`) or
+    // with the foot that tapped last (`same`).
+    cross: Words,
+    same: Words,
+    // Undivided movement costs by the column moved from. The slot of the last column
+    // is an unplaced foot, which comes from nowhere.
+    reach: [f32; SINGLE_COLS],
+    // The one from the last column, for the foot that is on it.
+    reach_last: f32,
+    // The sideswitch cost included in `cross` or `same`.
     side: f32,
+    // Whether the last column is tapped again.
+    repeats: bool,
 }
 
 pub(super) struct TapTable {
@@ -87,10 +90,11 @@ const SLOT_KEYS: [[u32; TAP_LAYER]; SINGLE_COLS] = {
     let mut index = 0;
     while index < SINGLE_COLS * TAP_LAYER {
         let (col, slot) = (index / TAP_LAYER, index % TAP_LAYER);
-        let (foot, other) = (TAP_FEET[slot / LANES], TAP_FEET[1 - slot / LANES]);
+        let (resting, other) = (slot / SINGLE_COLS, slot % SINGLE_COLS);
+        let (foot, moved) = (TAP_FEET[resting], TAP_FEET[1 - resting]);
         let mut key = (foot as u32) << (col * 3) | (FOOT_MASKS[foot_idx(foot)] as u32) << 24;
-        if slot % LANES != UNPLACED {
-            key |= (other as u32) << (LANE_COLS[col][slot % LANES] * 3);
+        if other != col {
+            key |= (moved as u32) << (other * 3);
         }
         keys[col][slot] = key;
         index += 1;
@@ -115,32 +119,20 @@ impl Layer {
     }
 }
 
-fn lane_of(col: usize, target: usize) -> usize {
-    let lane = LANE_COLS[col]
-        .iter()
-        .position(|&c| usize::from(c) == target);
-    lane.expect("every column has a lane")
-}
-
-const fn wide_slot(col: usize, slot: usize) -> usize {
-    slot / LANES * FOOT_SLOTS + LANE_COLS[col][slot % LANES] as usize
+// The slot named as in `tap_row`, which leaves room for toes.
+const fn wide_slot(slot: usize) -> usize {
+    slot / SINGLE_COLS * FOOT_SLOTS + slot % SINGLE_COLS
 }
 
 // Packs the tapped column and each rank's slot.
 #[inline(always)]
 fn layer_code(col: usize, slots: &[u8; TAP_LAYER]) -> u32 {
-    // Lanes ascend past the tapped column, which itself maps to the last lane.
     slots.iter().fold(col as u32, |code, &slot| {
         let (foot, other) = (
             usize::from(slot) / FOOT_SLOTS,
             usize::from(slot) % FOOT_SLOTS,
         );
-        let lane = if other == col {
-            UNPLACED
-        } else {
-            other - usize::from(other > col)
-        };
-        code << 3 | (foot * LANES + lane) as u32
+        code << 3 | (foot * SINGLE_COLS + other) as u32
     })
 }
 
@@ -205,27 +197,26 @@ fn reachable_layers(states: &TapStates) -> [Layer; SEEN_LAYERS] {
 
 fn build_move(layout: &StageLayout, states: &TapStates, last: usize, col: usize) -> TapMove {
     let side = f32::from(u8::from(layout.side_mask & 1 << col != 0)) * SIDESWITCH_WEIGHT;
-    let costs = |swap: usize| -> FootLanes {
-        std::array::from_fn(|foot| {
-            let from = |lane| (last, wide_slot(last, foot * LANES + lane));
-            std::array::from_fn(|lane| states.fixed_cost(from(lane), col, foot ^ swap, side))
+    let costs = |swap: usize| -> Words {
+        std::array::from_fn(|slot| {
+            let foot = (slot / SINGLE_COLS) ^ swap;
+            let cost = states.fixed_cost((last, wide_slot(slot)), col, foot, side);
+            cost.to_bits()
         })
     };
-    let source = std::array::from_fn(|slot| {
-        let foot = slot / LANES;
-        let target = wide_slot(col, slot) as u8;
-        (foot * LANES..(foot + 1) * LANES)
-            .find(|&from| states.edges_after(last, wide_slot(last, from), col)[foot].slot == target)
-            .unwrap_or(0) as u8
-    });
     TapMove {
         cross: costs(1),
         same: costs(0),
-        reach: LANE_COLS[last].map(|from| layout_movement_cost(layout, usize::from(from), col)),
-        source,
-        last_lane: lane_of(col, last) as u8,
-        tapped_lane: lane_of(last, col) as u8,
+        reach: std::array::from_fn(|from| {
+            if from == last {
+                0.0
+            } else {
+                layout_movement_cost(layout, from, col)
+            }
+        }),
+        reach_last: layout_movement_cost(layout, last, col),
         side,
+        repeats: last == col,
     }
 }
 
@@ -297,23 +288,153 @@ pub(super) fn estimate_nodes(rows: &[Row]) -> usize {
     nodes + nodes / 4
 }
 
-fn with_footswitch(tap: &TapMove, footswitch: f32) -> (FootLanes, FootLanes) {
-    let (mut cross, mut same) = (tap.cross, tap.same);
-    let charge = |cost: &mut f32| *cost = charge_footswitch(*cost, footswitch, tap.side);
-    let lane = usize::from(tap.tapped_lane);
-    if lane == UNPLACED {
-        cross.as_flattened_mut().iter_mut().for_each(charge);
-    } else {
-        let switches = same.iter_mut().map(|lanes| &mut lanes[lane]);
-        switches.for_each(charge);
+/// Lanes on each column, by half. Aligned so that none spans two cache lines.
+#[repr(align(64))]
+struct On([Words; SINGLE_COLS]);
+static ON: On = {
+    let mut on = [[0; TAP_LAYER]; SINGLE_COLS];
+    let mut slot = 0;
+    while slot < TAP_LAYER {
+        on[slot % SINGLE_COLS][slot] = u32::MAX;
+        slot += 1;
     }
-    (cross, same)
+    On(on)
+};
+
+/// As `charge_footswitch` in the lanes of `on`, adding nothing in the others.
+#[inline(always)]
+fn charge_lanes<V: Lanes>(costs: V, footswitch: f32, side: f32, on: V) -> V {
+    let side = V::splat_cost(side).and(on);
+    let footswitch = V::splat_cost(footswitch).and(on);
+    costs.sub(side).add(footswitch).add(side)
 }
 
+// Right at the threshold a footswitch costs nothing, yet charging that would still round.
+const FOOTSWITCH_COSTS_FROM: f32 = SLOW_FOOTSWITCH_THRESHOLD.next_up();
+
+/// Costs by slot after a tap on `col` with the last one on `last`, and the tied edges as
+/// run words hold them. Constants and masks are kept out of registers for long, so that
+/// all vectors fit. Spilling one would stall the loads of `ON` in runs where both lie at
+/// the same place in a page.
 #[inline(always)]
-fn edge_costs(costs: &[f32; TAP_LAYER], fixed: &FootLanes, step: [f32; LANES]) -> [f32; TAP_LAYER] {
-    let fixed = fixed.as_flattened();
-    std::array::from_fn(|slot| costs[slot] + (fixed[slot] + step[slot % LANES]))
+fn solve_tap<V: Lanes>(
+    costs: V,
+    (last, col): (usize, usize),
+    tap: &TapMove,
+    elapsed: f32,
+) -> (V, u32) {
+    let (mut cross, mut same) = (V::load(&tap.cross), V::load(&tap.same));
+    if is_within(elapsed, FOOTSWITCH_COSTS_FROM, SLOW_FOOTSWITCH_IGNORE) {
+        let footswitch = tap_footswitch_cost(elapsed);
+        if tap.repeats {
+            cross = charge_lanes(cross, footswitch, tap.side, V::splat(u32::MAX));
+        } else {
+            same = charge_lanes(same, footswitch, tap.side, V::load(&ON.0[col]));
+        }
+    }
+    let mut same_step = tap.reach_last / elapsed;
+    if tap.repeats && elapsed.to_bits() < JACK_THRESHOLD.to_bits() {
+        same_step += quick_jack_cost(elapsed);
+    }
+    let cross_step = V::quotients(&tap.reach, elapsed);
+    let same_step = V::splat_cost(same_step);
+    // Edges that cross end in the half they do not come from.
+    let cross = costs.add(cross.add(cross_step)).swap_halves();
+    let same = costs.add(same.add(same_step));
+
+    let (on_last, on_col) = (V::load(&ON.0[last]), V::load(&ON.0[col]));
+    let merging = V::splat_cost(f32::INFINITY).or_else(on_last.or(on_col), same);
+    let (mut crossed, mut unplaced) = (cross.lowest(), merging.lowest());
+    // A repeated column merges both groups into one slot.
+    if tap.repeats {
+        crossed = crossed.min(unplaced);
+        unplaced = crossed;
+    }
+    let ties =
+        cross.equals(crossed).mask_bits() | merging.equals(unplaced).mask_bits() << SAME_SHIFT;
+    let costs = same.or_else(on_last, crossed).or_else(on_col, unplaced);
+    (costs, ties)
+}
+
+/// Solves consecutive plain taps from `start` on, beginning at a precomputed
+/// layer. Returns the first unsolved row.
+#[inline(always)]
+fn solve_run<V: Lanes>(
+    g: &mut StepParityGenerator,
+    table: &TapTable,
+    mut shape: usize,
+    start: usize,
+) -> usize {
+    let before = &g.rows[start - 1];
+    if before.has_live_hold {
+        return start;
+    }
+    let code = table.codes[shape];
+    let mut costs = [0; TAP_LAYER];
+    for (rank, link) in g.prev_links.iter().enumerate() {
+        costs[code_slot(code, rank)] = link.cost.to_bits();
+    }
+
+    let mut costs = V::load(&costs);
+    let mut last = (code >> (3 * TAP_LAYER)) as usize % SINGLE_COLS;
+    let mut last_second = before.second;
+    let mut solved = start;
+    let nodes = &mut g.single_nodes;
+    let entry = nodes.len();
+    // Room for the words is made outside the loop over the rows, as a call within it would
+    // have vectors spilled for every row.
+    loop {
+        if nodes.len() == nodes.capacity() {
+            nodes.reserve(1);
+        }
+        let first = solved;
+        for (row, node) in g.rows[first..].iter().zip(nodes.spare_capacity_mut()) {
+            let elapsed = row.second - last_second;
+            if !is_plain_tap(row) || !solvable_gap(elapsed) {
+                break;
+            }
+            let col = row.note_mask.trailing_zeros() as usize % SINGLE_COLS;
+            let ties;
+            (costs, ties) = solve_tap(costs, (last, col), &table.moves[last][col], elapsed);
+            node.write(ties | (shape as u32) << SHAPE_SHIFT);
+            shape = usize::from(table.next[shape][col]);
+            (last, last_second) = (col, row.second);
+            solved += 1;
+        }
+        // SAFETY: Every row solved wrote the next word of the spare capacity.
+        unsafe { nodes.set_len(nodes.len() + (solved - first)) };
+        if nodes.len() < nodes.capacity() || solved == g.rows.len() {
+            break;
+        }
+    }
+
+    if solved == start {
+        return solved;
+    }
+    // Only the first word of a run is marked as its entry, which tells
+    // backtracking how to leave the run.
+    nodes[entry] |= RUN_ENTRY;
+    let costs = costs.store();
+    let code = table.codes[shape];
+    for (rank, link) in g.prev_links.iter_mut().enumerate() {
+        let slot = code_slot(code, rank);
+        link.cost = f32::from_bits(costs[slot]);
+        let exit = RUN_EXIT + (rank * TAP_LAYER + slot) as u32;
+        g.single_nodes
+            .push(SLOT_KEYS[last][slot] | exit << SINGLE_PRED_SHIFT);
+    }
+    solved
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+fn solve_run_wide(
+    g: &mut StepParityGenerator,
+    table: &TapTable,
+    shape: usize,
+    start: usize,
+) -> usize {
+    solve_run::<lanes::Wide>(g, table, shape, start)
 }
 
 /// Solves consecutive plain taps from `start` on, beginning at a precomputed
@@ -321,82 +442,15 @@ fn edge_costs(costs: &[f32; TAP_LAYER], fixed: &FootLanes, step: [f32; LANES]) -
 pub(super) fn solve_tap_run(
     g: &mut StepParityGenerator,
     table: &TapTable,
-    mut shape: usize,
+    shape: usize,
     start: usize,
 ) -> usize {
-    let code = table.codes[shape];
-    let mut costs = [0.0; TAP_LAYER];
-    for (rank, link) in g.prev_links.iter().enumerate() {
-        costs[code_slot(code, rank)] = link.cost;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was just detected.
+        return unsafe { solve_run_wide(g, table, shape, start) };
     }
-
-    // Only the first word of a run names a shape, which tells backtracking how
-    // to leave the run.
-    let mut entry = (shape as u32 + 1) << ENTRY_SHIFT;
-    let mut last_col = (code >> (3 * TAP_LAYER)) as usize;
-    let mut last = &g.rows[start - 1];
-    let mut solved = start;
-    for row in &g.rows[start..] {
-        if !continues_run(row, last) {
-            break;
-        }
-        let elapsed = row.second - last.second;
-        let col = row.note_mask.trailing_zeros() as usize % SINGLE_COLS;
-        let tap = &table.moves[last_col][col];
-        let tags = &table.tags[shape];
-
-        let mut step = tap.reach.map(|distance| distance / elapsed);
-        let mut same_step = std::mem::take(&mut step[UNPLACED]);
-        if col == last_col {
-            same_step += tap_jack_cost(elapsed);
-        }
-        let footswitch = tap_footswitch_cost(elapsed);
-        let (cross, same) = if footswitch == 0.0 {
-            (tap.cross, tap.same)
-        } else {
-            with_footswitch(tap, footswitch)
-        };
-        let cross = edge_costs(&costs, &cross, step);
-        let same = edge_costs(&costs, &same, [same_step; LANES]);
-
-        let pick =
-            |edges: &[f32; TAP_LAYER], slot: usize| rank_cost(edges[slot], u32::from(tags[slot]));
-        let last_lane = usize::from(tap.last_lane) % LANES;
-        let tapped_lane = usize::from(tap.tapped_lane) % LANES;
-        costs = tap.source.map(|slot| same[usize::from(slot) % TAP_LAYER]);
-        let mut word = std::mem::take(&mut entry);
-        for foot in 0..2 {
-            let (own, other) = (foot * LANES, (1 - foot) * LANES);
-            let unplaced = pick(&same, own + tapped_lane).min(pick(&same, own + UNPLACED));
-            let mut crossed = pick(&cross, other)
-                .min(pick(&cross, other + 1))
-                .min(pick(&cross, other + 2).min(pick(&cross, other + 3)));
-            // A repeated column merges both groups into the unplaced lane.
-            if last_lane == UNPLACED {
-                crossed = crossed.min(unplaced);
-            }
-            costs[own + UNPLACED] = ranked_cost(unplaced);
-            costs[own + last_lane] = ranked_cost(crossed);
-            word |= ((unplaced as u32 % 8) | ((crossed as u32 % 8) << 3)) << (foot * FOOT_BITS);
-        }
-        g.single_nodes.push(word);
-        shape = usize::from(table.next[shape][col]);
-        (last, last_col) = (row, col);
-        solved += 1;
-    }
-
-    if solved == start {
-        return solved;
-    }
-    let code = table.codes[shape];
-    for (rank, link) in g.prev_links.iter_mut().enumerate() {
-        let slot = code_slot(code, rank);
-        link.cost = costs[slot];
-        let exit = RUN_EXIT + (rank * TAP_LAYER + slot) as u32;
-        g.single_nodes
-            .push(SLOT_KEYS[last_col][slot] | exit << SINGLE_PRED_SHIFT);
-    }
-    solved
+    solve_run::<lanes::Baseline>(g, table, shape, start)
 }
 
 /// Follows the solved path back through a run, from its written-out node `cur`
@@ -410,6 +464,7 @@ pub(super) fn backtrack_run(
     cur: usize,
     end: usize,
 ) -> (usize, usize) {
+    const HALF: u32 = (1 << SINGLE_COLS) - 1;
     let exit = (g.single_nodes[cur] >> SINGLE_PRED_SHIFT) as usize % (TAP_LAYER * TAP_LAYER);
     let mut slot = exit % TAP_LAYER;
     let mut index = cur - exit / TAP_LAYER;
@@ -420,20 +475,25 @@ pub(super) fn backtrack_run(
         index -= 1;
         row -= 1;
         g.single_nodes[keys_at + row] = SLOT_KEYS[col][slot];
-        let last_col = tapped(row - 1);
-        let tap = &table.moves[last_col][col];
+        let last = tapped(row - 1);
         let word = g.single_nodes[index];
-        let (won, lane) = (word >> (slot / LANES * FOOT_BITS), slot % LANES);
-        slot = if lane == usize::from(tap.last_lane) {
-            (won >> 3) as usize % TAP_LAYER
-        } else if lane == UNPLACED {
-            won as usize % TAP_LAYER
-        } else {
-            usize::from(tap.source[slot])
-        };
-        col = last_col;
-        if let Some(shape) = (word >> ENTRY_SHIFT).checked_sub(1) {
-            let rank = usize::from(table.tags[shape as usize][slot]) / TAP_LAYER;
+        let tags = &table.tags[(word >> SHAPE_SHIFT) as usize % 256];
+        let (own, other) = (slot & SINGLE_COLS, slot % SINGLE_COLS);
+        let crossed = (word >> own & HALF) << (SINGLE_COLS - own);
+        let same = word >> SAME_SHIFT & HALF << own;
+        // A slot that no edges merge into has none tied.
+        let mut tied = (crossed * u32::from(other == last)) | (same * u32::from(other == col));
+        if tied & tied.wrapping_sub(1) != 0 {
+            let first = (0..TAP_LAYER).filter(|&slot| tied >> slot & 1 != 0);
+            let first = first.min_by_key(|&slot| tags[slot]);
+            tied = 1 << first.unwrap_or(slot);
+        }
+        if tied != 0 {
+            slot = tied.trailing_zeros() as usize % TAP_LAYER;
+        }
+        col = last;
+        if word & RUN_ENTRY != 0 {
+            let rank = usize::from(tags[slot]) / TAP_LAYER;
             return (row, index - TAP_LAYER + rank);
         }
     }
@@ -441,7 +501,9 @@ pub(super) fn backtrack_run(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{dance_single_cache, parity_gen};
+    use super::super::{
+        LayerLink, chosen_keys, dance_single_cache, parity_finish, parity_gen, row_new,
+    };
     use super::*;
 
     #[test]
@@ -451,5 +513,67 @@ mod tests {
         assert_eq!(size_of::<TapMove>(), 96);
         assert!(size_of::<TapTable>() <= 4_096);
         assert!(table.codes.is_sorted_by(|a, b| a < b));
+    }
+
+    // Random taps whose gaps lie on both sides of every timing cutoff.
+    fn random_taps(seed: u32) -> Vec<Row> {
+        const GAPS: [f32; 8] = [0.05, 0.0625, 0.1, 0.125, 0.2, 0.25, 0.3125, 0.5];
+        let mut random = seed.wrapping_mul(0x9e37_79b9) | 1;
+        let mut next = |below: usize| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            random as usize % below
+        };
+        let gaps = 1 + seed as usize % GAPS.len();
+        let mut second = 0.0;
+        let mut tap = |_| {
+            second += GAPS[next(gaps)];
+            let mut row = row_new();
+            row.second = second;
+            row.note_count = 1;
+            row.note_mask = 1 << next(SINGLE_COLS);
+            row
+        };
+        (0..300).map(&mut tap).collect()
+    }
+
+    type Solve = fn(&mut StepParityGenerator, &TapTable, usize, usize) -> usize;
+
+    #[test]
+    fn kernels_agree() {
+        for shape in 0..TAP_SHAPES {
+            let run = |solve: Solve| {
+                let mut g = parity_gen(dance_single_cache(), false);
+                let table = g.tap_table.expect("dance-single has a tap table");
+                g.rows = random_taps(shape as u32);
+                let cost = |rank| (rank * 5 % 7) as f32 * 40.0;
+                let links = (0..TAP_LAYER).map(|rank| LayerLink { cost: cost(rank) });
+                g.prev_links = links.collect();
+                let solved = solve(&mut g, table, shape, 1);
+                assert_eq!(solved, g.rows.len());
+                let costs = g.prev_links.iter().map(|link| link.cost.to_bits());
+                (costs.collect::<Vec<_>>(), g.single_nodes)
+            };
+            let detected = run(solve_tap_run);
+            assert_eq!(run(solve_run::<lanes::Baseline>), detected, "shape {shape}");
+            assert_eq!(run(solve_run::<lanes::Arrays>), detected, "shape {shape}");
+        }
+    }
+
+    #[test]
+    fn runs_match_general_solver() {
+        for seed in 0..64 {
+            let solve = |tabulated: bool| {
+                let mut g = parity_gen(dance_single_cache(), true);
+                if !tabulated {
+                    (g.tap_states, g.tap_table) = (None, None);
+                }
+                g.rows = random_taps(seed);
+                assert!(parity_finish(&mut g));
+                chosen_keys(&g).to_vec()
+            };
+            assert_eq!(solve(true), solve(false), "seed {seed}");
+        }
     }
 }

@@ -578,12 +578,32 @@ fn minimize_typed<const L: usize>(
     }
 }
 
+/// Makes room for the rows of a chart and of the longer ones of its type after it.
+fn reserve_rows<const L: usize>(
+    rows: &mut stats::TypedRowsScratch<L>,
+    entry: &ParsedChartEntry<'_>,
+    later: &[ParsedChartEntry<'_>],
+) {
+    let len = entry.note_data.len();
+    if rows.row_capacity() < len / (L + 1) {
+        let same_type = later
+            .iter()
+            .filter(|other| other.fields[0] == entry.fields[0]);
+        rows.reserve_for_text(
+            same_type
+                .map(|other| other.note_data.len())
+                .fold(len, usize::max),
+        );
+    }
+}
+
 /// Processes a single chart's data to produce a `ChartSummary`.
 // Field-for-field chart assembly is kept together to make every output value
 // auditable against the source format.
 #[allow(clippy::too_many_lines)]
 fn build_chart_summary<'a>(
     entry: &'a ParsedChartEntry<'_>,
+    later_entries: &[ParsedChartEntry<'_>],
     global_attacks_opt: Option<&[u8]>,
     global_bpms_raw: &str,
     global_stops_raw: &str,
@@ -684,8 +704,10 @@ fn build_chart_summary<'a>(
             stats_are_judged = is_judged;
             minimized
         } else if lanes == 8 {
+            reserve_rows(rows8, entry, later_entries);
             minimize_typed(chart_data, rows8, notes)
         } else {
+            reserve_rows(rows4, entry, later_entries);
             minimize_typed(chart_data, rows4, notes)
         };
     stats_are_judged |= rows4.is_judged() || rows8.is_judged();
@@ -1483,9 +1505,10 @@ fn analyze_with_scratch_impl<T, MapNote: FnMut(ParsedChartNote) -> T>(
     let mut chart_timing_cache = ChartTimingCache::default();
     let options_ref = &options;
     let compiled_custom_patterns_ref = compiled_custom_patterns;
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         if let Some((summary, chart_length)) = build_chart_summary(
             entry,
+            &entries[index + 1..],
             global_attacks_opt,
             &cleaned_global_bpms,
             &cleaned_global_stops,

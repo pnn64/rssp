@@ -2071,6 +2071,15 @@ impl<'a> BeatTimeCursorF32<'a> {
         self.time_past_event(target_beat, target_row)
     }
 
+    /// `time_for_beat` for a row and its own beat. A constant tempo needs only the row,
+    /// which very late beats no longer lead back to.
+    pub(crate) fn time_for_row(&mut self, row: i32, beat: f32) -> f64 {
+        if let Some((start, bps, offset)) = self.fixed {
+            return f64::from(start + note_row_to_beat_f32(row) / bps) - offset;
+        }
+        self.time_for_beat(f64::from(beat))
+    }
+
     fn time_past_event(&mut self, target_beat: f64, target_row: i32) -> f64 {
         if target_row < self.last_target_row {
             self.state = GetBeatStateF32 {
@@ -2083,6 +2092,57 @@ impl<'a> BeatTimeCursorF32<'a> {
         self.event_limit = next_event_limit_f32(self.timing, &self.state);
         self.bps = state_bps_f32(self.timing, &self.state);
         f64::from(elapsed) - self.timing.global_offset_sec
+    }
+
+    /// Fills `seconds` with what `time_for_beat` gives for the beats of ascending
+    /// `rows`. Those that `skips` names may be left as they are.
+    pub(crate) fn times_for_rows(
+        &mut self,
+        rows: &[i32],
+        seconds: &mut [f32],
+        skips: impl Fn(usize) -> bool,
+    ) {
+        let offset = self.timing.global_offset_sec;
+        if let Some((start, bps, _)) = self.fixed {
+            fill_times(rows, seconds, 0, start, bps, offset);
+            return;
+        }
+        let mut at = 0;
+        while at < rows.len() {
+            if !(self.last_target_row..self.event_limit).contains(&rows[at]) {
+                if !skips(at) {
+                    let beat = f64::from(note_row_to_beat_f32(rows[at]));
+                    seconds[at] = self.time_past_event(beat, rows[at]) as f32;
+                }
+                at += 1;
+                continue;
+            }
+            // Most blocks end before the next event does.
+            let end = if rows[rows.len() - 1] < self.event_limit {
+                rows.len()
+            } else {
+                at + rows[at..].partition_point(|&row| row < self.event_limit)
+            };
+            let (rows, seconds) = (&rows[at..end], &mut seconds[at..end]);
+            if self.state.is_warping {
+                seconds.fill((f64::from(self.state.last_time + 0.0) - offset) as f32);
+            } else {
+                let (origin, start) = (self.state.last_row, self.state.last_time);
+                fill_times(rows, seconds, origin, start, self.bps, offset);
+            }
+            self.last_target_row = rows[rows.len() - 1];
+            at = end;
+        }
+    }
+}
+
+// Seconds of rows after `origin`, which is at `start`, in a loop simple enough to
+// compile to vectors.
+#[inline(always)]
+fn fill_times(rows: &[i32], seconds: &mut [f32], origin: i32, start: f32, bps: f32, offset: f64) {
+    for (second, &row) in seconds.iter_mut().zip(rows) {
+        let elapsed = note_row_to_beat_f32(row - origin) / bps;
+        *second = (f64::from(start + elapsed) - offset) as f32;
     }
 }
 

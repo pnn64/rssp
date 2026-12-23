@@ -12,8 +12,8 @@
 use super::{
     DOUBLESTEP_WEIGHT, FOOT_MASKS, INVALID_COLUMN, LayerLink, MAX_COLUMNS, NUM_FEET, Row,
     SIDESWITCH_WEIGHT, SPIN_WEIGHT, StageLayout, StepParityGenerator, StepParityNode, TAP_FEET,
-    calc_facing_cost, foot_idx, layout_cols, layout_movement_cost, spin_class, state_from_key,
-    state_new, tap_footswitch_cost, tap_jack_cost,
+    calc_facing_cost, foot_idx, is_within, layout_cols, layout_movement_cost, spin_class,
+    state_from_key, state_new, tap_footswitch_cost, tap_jack_cost,
 };
 
 pub(super) const TAP_SLOTS: usize = 2 * MAX_COLUMNS;
@@ -142,8 +142,8 @@ pub(super) const fn is_plain_tap(row: &Row) -> bool {
 
 /// Whether movement over this time has a finite, nonnegative cost.
 #[inline(always)]
-pub(super) fn solvable_gap(elapsed: f32) -> bool {
-    (MIN_ELAPSED..f32::INFINITY).contains(&elapsed)
+pub(super) const fn solvable_gap(elapsed: f32) -> bool {
+    is_within(elapsed, MIN_ELAPSED, f32::INFINITY)
 }
 
 /// Whether tabulated edges cover the tap on `row` after `last`.

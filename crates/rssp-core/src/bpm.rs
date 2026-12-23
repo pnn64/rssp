@@ -158,10 +158,13 @@ pub fn clean_and_normalize_float_digits(param: &str) -> (String, String) {
 
 #[must_use]
 pub fn clean_norm_map_cow(param: &str) -> (Cow<'_, str>, String) {
-    let mut normalized = String::with_capacity(param.len());
     if param.is_empty() {
-        return (Cow::Borrowed(param), normalized);
+        return (Cow::Borrowed(param), String::new());
     }
+    // Zeros are filled in up to at least "0.000=0.000", so shorter ones would have to grow.
+    let must_grow = param.len() < 11 && param.contains('=');
+    let capacity = if must_grow { 16 } else { param.len() };
+    let mut normalized = String::with_capacity(capacity);
     let mut entries = param.split(',');
     while let Some(entry) = entries.next() {
         if !entry.is_empty() && entry_is_trimmed(entry) {
