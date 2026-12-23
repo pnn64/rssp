@@ -180,14 +180,86 @@ pub(crate) fn push_row_beats(beats: &mut Vec<f32>, start: f32, step: f32, rows: 
     if rows.is_power_of_two() && rows <= 512 && (0.0..=130_000.0).contains(&start) {
         // Steps down to 1/128 stay exact in f32 here, if the start is a whole beat.
         debug_assert!(start.fract() == 0.0 && step * rows as f32 == 4.0);
-        beats.extend((0..rows as i32).map(|row| row as f32 * step + start));
+        beats.reserve(rows);
+        let len = beats.len();
+        // SAFETY: `beats` just reserved capacity for `rows` additional elements.
+        unsafe {
+            let dst = beats.as_mut_ptr().add(len);
+            #[cfg(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                target_feature = "sse2"
+            ))]
+            if rows >= 4 {
+                #[cfg(target_arch = "x86")]
+                use std::arch::x86 as simd;
+                #[cfg(target_arch = "x86_64")]
+                use std::arch::x86_64 as simd;
+                let v_start = simd::_mm_set1_ps(start);
+                let v_step = simd::_mm_set1_ps(step);
+                let v_four = simd::_mm_set1_ps(4.0);
+                let mut v_idx = simd::_mm_setr_ps(0.0, 1.0, 2.0, 3.0);
+                let mut i = 0usize;
+                while i < rows {
+                    let v = simd::_mm_add_ps(simd::_mm_mul_ps(v_idx, v_step), v_start);
+                    simd::_mm_storeu_ps(dst.add(i), v);
+                    v_idx = simd::_mm_add_ps(v_idx, v_four);
+                    i += 4;
+                }
+                beats.set_len(len + rows);
+                return;
+            }
+            for i in 0..rows {
+                dst.add(i).write(i as f32 * step + start);
+            }
+            beats.set_len(len + rows);
+        }
         return;
     }
+    push_row_beats_slow(beats, start, step, rows);
+}
+
+#[inline]
+fn push_row_beats_slow(beats: &mut Vec<f32>, start: f32, step: f32, rows: usize) {
     // Within these limits the f64 sum is exact, so narrowing it rounds once, as
     // the fused operation does, without a libm call on targets lacking FMA.
     if rows <= 4096 && (0.0..=1_048_576.0).contains(&start) {
-        let (start, step) = (f64::from(start), f64::from(step));
-        beats.extend((0..rows as i32).map(|row| (f64::from(row) * step + start) as f32));
+        let (start_d, step_d) = (f64::from(start), f64::from(step));
+        beats.reserve(rows);
+        let len = beats.len();
+        // SAFETY: `beats` just reserved capacity for `rows` additional elements.
+        unsafe {
+            let dst = beats.as_mut_ptr().add(len);
+            let mut i = 0usize;
+            #[cfg(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                target_feature = "sse2"
+            ))]
+            {
+                #[cfg(target_arch = "x86")]
+                use std::arch::x86 as simd;
+                #[cfg(target_arch = "x86_64")]
+                use std::arch::x86_64 as simd;
+                let v_start = simd::_mm_set1_pd(start_d);
+                let v_step = simd::_mm_set1_pd(step_d);
+                let v_four = simd::_mm_set1_pd(4.0);
+                let mut v_i0 = simd::_mm_setr_pd(0.0, 1.0);
+                let mut v_i1 = simd::_mm_setr_pd(2.0, 3.0);
+                while i + 4 <= rows {
+                    let d0 = simd::_mm_add_pd(simd::_mm_mul_pd(v_i0, v_step), v_start);
+                    let d1 = simd::_mm_add_pd(simd::_mm_mul_pd(v_i1, v_step), v_start);
+                    let f = simd::_mm_movelh_ps(simd::_mm_cvtpd_ps(d0), simd::_mm_cvtpd_ps(d1));
+                    simd::_mm_storeu_ps(dst.add(i), f);
+                    v_i0 = simd::_mm_add_pd(v_i0, v_four);
+                    v_i1 = simd::_mm_add_pd(v_i1, v_four);
+                    i += 4;
+                }
+            }
+            while i < rows {
+                dst.add(i).write((f64::from(i as i32) * step_d + start_d) as f32);
+                i += 1;
+            }
+            beats.set_len(len + rows);
+        }
     } else {
         beats.extend((0..rows).map(|row| (row as f32).mul_add(step, start)));
     }

@@ -22,8 +22,14 @@ use super::{
     DOUBLESTEP_WEIGHT, FOOT_MASKS, INVALID_COLUMN, LEFT_FOOT_MASK, LayerLink, NO_ARRANGEMENT,
     RIGHT_FOOT_MASK, SIDESWITCH_WEIGHT, SINGLE_COLS, SINGLE_PRED_SHIFT, SINGLE_STATE_COUNT,
     SPIN_WEIGHT, START_BASE4, STATE_BASE4, StageLayout, StateBase4, StepParityGenerator, TAP_FEET,
-    foot_idx, layout_movement_cost, tap_footswitch_cost, tap_jack_cost,
+    foot_idx, tap_footswitch_cost, tap_jack_cost,
 };
+#[cfg(not(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+)))]
+use super::layout_movement_cost;
+use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
 // Slots of the left foot on the tapped column, then of the right foot. In each
@@ -99,6 +105,18 @@ pub(super) static TAP_SLOTS: [[TapSlot; SLOTS]; SINGLE_COLS] = {
         index += 1;
     }
     slots
+};
+
+const _: () = {
+    let mut c = 0;
+    while c < SINGLE_COLS {
+        let mut s = 0;
+        while s < SLOTS {
+            assert!((TAP_SLOTS[c][s].state as usize) < ARRANGEMENTS);
+            s += 1;
+        }
+        c += 1;
+    }
 };
 
 pub(super) struct TapStates {
@@ -216,44 +234,105 @@ struct TapCosts {
     has_doublestep: bool,
 }
 
-fn tap_costs(layout: &StageLayout, col: usize, elapsed: f32, after_live_hold: bool) -> TapCosts {
-    let mut step = [0.0; STEP_CODES];
-    for (from, cost) in step.iter_mut().enumerate().take(SINGLE_COLS) {
+#[inline(always)]
+fn fill_tap_costs(
+    out: &mut TapCosts,
+    layout: &StageLayout,
+    col: usize,
+    elapsed: f32,
+    after_live_hold: bool,
+) {
+    out.step = [0.0; STEP_CODES];
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::{_mm_div_ps, _mm_loadu_ps, _mm_set1_ps, _mm_storeu_ps};
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::{_mm_div_ps, _mm_loadu_ps, _mm_set1_ps, _mm_storeu_ps};
+        let base = col * super::MAX_COLUMNS;
+        // SAFETY: SSE2 is enabled for the build; `col < SINGLE_COLS` so
+        // `base + SINGLE_COLS <= DIST_LEN` and `out.step` has 16 elements.
+        unsafe {
+            let dist = _mm_loadu_ps(layout.movement_costs.as_ptr().add(base));
+            let quot = _mm_div_ps(dist, _mm_set1_ps(elapsed));
+            _mm_storeu_ps(out.step.as_mut_ptr(), quot);
+        }
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    )))]
+    for (from, cost) in out.step.iter_mut().enumerate().take(SINGLE_COLS) {
         *cost = layout_movement_cost(layout, col, from) / elapsed;
     }
-    step[CODE_JACK + col] = tap_jack_cost(elapsed);
+    out.step[CODE_JACK + col] = tap_jack_cost(elapsed);
     let footswitch = tap_footswitch_cost(elapsed);
-    TapCosts {
-        step,
-        footswitch: [0.0, footswitch, 0.0, footswitch],
-        sideswitch: [0.0, 0.0, SIDESWITCH_WEIGHT, SIDESWITCH_WEIGHT],
-        has_footswitch: footswitch != 0.0,
-        has_doublestep: !after_live_hold,
-    }
+    out.footswitch = [0.0, footswitch, 0.0, footswitch];
+    out.sideswitch = [0.0, 0.0, SIDESWITCH_WEIGHT, SIDESWITCH_WEIGHT];
+    out.has_footswitch = footswitch != 0.0;
+    out.has_doublestep = !after_live_hold;
 }
 
-#[cfg_attr(test, derive(Default))]
 pub(super) struct TapLayer {
     // Solving writes each edge's slot before knowing whether it is new. A layer
     // has at most 26, so the write past its end stays within the array.
-    slots: [u8; SLOTS],
-    costs: [f32; SLOTS],
+    slots: [MaybeUninit<u8>; SLOTS],
+    costs: [MaybeUninit<f32>; SLOTS],
     // Position of each state's best predecessor in the layer before.
-    preds: [u32; SLOTS],
+    preds: [MaybeUninit<u32>; SLOTS],
     len: usize,
+}
+
+#[cfg(test)]
+impl Default for TapLayer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TapLayer {
     #[cfg(test)]
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            slots: [MaybeUninit::uninit(); SLOTS],
+            costs: [MaybeUninit::uninit(); SLOTS],
+            preds: [MaybeUninit::uninit(); SLOTS],
+            len: 0,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn push(&mut self, slot: usize, cost: f32) {
-        self.slots[self.len] = slot as u8;
-        self.costs[self.len] = cost;
+        self.slots[self.len].write(slot as u8);
+        self.costs[self.len].write(cost);
         self.len += 1;
+    }
+
+    #[inline(always)]
+    fn slots(&self) -> &[u8] {
+        // SAFETY: `self.slots[..self.len]` are always initialized.
+        unsafe { std::slice::from_raw_parts(self.slots.as_ptr().cast(), self.len) }
+    }
+
+    #[inline(always)]
+    fn costs(&self) -> &[f32] {
+        // SAFETY: `self.costs[..self.len]` are always initialized.
+        unsafe { std::slice::from_raw_parts(self.costs.as_ptr().cast(), self.len) }
+    }
+
+    #[inline(always)]
+    fn preds(&self) -> &[u32] {
+        // SAFETY: `self.preds[..self.len]` are always initialized.
+        unsafe { std::slice::from_raw_parts(self.preds.as_ptr().cast(), self.len) }
     }
 
     /// The slots and costs of its states in insertion order.
     pub(super) fn states(&self) -> impl Iterator<Item = (usize, f32)> {
-        let states = self.slots.iter().zip(&self.costs).take(self.len);
+        let states = self.slots().iter().zip(self.costs());
         states.map(|(&slot, &cost)| (usize::from(slot) % SLOTS, cost))
     }
 }
@@ -262,22 +341,24 @@ impl TapLayer {
 /// before it.
 #[allow(clippy::needless_bitwise_bool)] // Whether a cost applies is close to random.
 #[inline(always)]
-fn solve_layer(
+fn solve_layer<'a>(
     states: &TapStates,
     costs: &TapCosts,
     col: usize,
     from: impl Iterator<Item = (u8, u8, f32)>,
-) -> TapLayer {
+    out: &'a mut MaybeUninit<TapLayer>,
+) -> &'a mut TapLayer {
     let mut best = [u64::MAX; SLOTS];
-    let mut layer = TapLayer {
-        slots: [0; SLOTS],
-        costs: [0.0; SLOTS],
-        preds: [0; SLOTS],
-        len: 0,
-    };
+    let ptr = out.as_mut_ptr();
+    // SAFETY: `ptr` points to valid aligned storage for `TapLayer`.
+    let slots = unsafe { &mut (*ptr).slots };
+    let mut len = 0usize;
     let mut seen = 0u32;
     for (index, (state, repeatable, cost)) in from.enumerate() {
-        let edges = &states.edges[usize::from(state)][col];
+        debug_assert!(usize::from(state) <= ARRANGEMENTS);
+        // SAFETY: callers pass `START` (`ARRANGEMENTS`), `SingleTable::arrangement`
+        // (`< ARRANGEMENTS`), or `TAP_SLOTS::state` (`< ARRANGEMENTS`).
+        let edges = &unsafe { states.edges.get_unchecked(usize::from(state)) }[col];
         for (edge, side) in edges.iter().zip([LEFT_FOOT_MASK, RIGHT_FOOT_MASK]) {
             let repeats = repeatable & side != 0;
             let doublesteps = repeats & !edge.in_place & costs.has_doublestep;
@@ -293,21 +374,30 @@ fn solve_layer(
             let slot = usize::from(edge.slot) % SLOTS;
             best[slot] = best[slot].min(rank_cost(total, index as u32));
             // Record the slot, and keep it only on its first appearance.
-            layer.slots[layer.len % SLOTS] = edge.slot;
-            layer.len += usize::from(seen & 1 << slot == 0);
+            slots[len % SLOTS].write(edge.slot);
+            len += usize::from(seen & 1 << slot == 0);
             seen |= 1 << slot;
         }
     }
-    for index in 0..layer.len % SLOTS {
-        let ranked = best[usize::from(layer.slots[index]) % SLOTS];
-        layer.costs[index] = ranked_cost(ranked);
-        layer.preds[index] = ranked as u32;
+    let len = len % SLOTS;
+    // SAFETY: `ptr` points to valid aligned storage for `TapLayer`, and the loop
+    // writes `costs[..len]`, `preds[..len]`, and `len`; `slots[..len]` was written above.
+    unsafe {
+        (*ptr).len = len;
+        let out_costs = &mut (*ptr).costs;
+        let out_preds = &mut (*ptr).preds;
+        for index in 0..len {
+            let slot = usize::from(slots[index].assume_init()) % SLOTS;
+            let ranked = best[slot];
+            out_costs[index].write(ranked_cost(ranked));
+            out_preds[index].write(ranked as u32);
+        }
+        out.assume_init_mut()
     }
-    layer
 }
 
 fn push_layer(nodes: &mut Vec<u32>, col: usize, layer: &TapLayer, prev_len: usize) {
-    let links = layer.slots.iter().zip(&layer.preds).take(layer.len);
+    let links = layer.slots().iter().zip(layer.preds());
     nodes.extend(links.enumerate().map(|(index, (&slot, &pred))| {
         let delta = (prev_len + index) as u32 - pred;
         TAP_SLOTS[col][usize::from(slot) % SLOTS].key | delta << SINGLE_PRED_SHIFT
@@ -316,8 +406,8 @@ fn push_layer(nodes: &mut Vec<u32>, col: usize, layer: &TapLayer, prev_len: usiz
 
 fn store_costs(g: &mut StepParityGenerator, layer: &TapLayer) {
     g.prev_links.clear();
-    let costs = layer.costs.iter().take(layer.len);
-    g.prev_links.extend(costs.map(|&cost| LayerLink { cost }));
+    g.prev_links
+        .extend(layer.costs().iter().map(|&cost| LayerLink { cost }));
 }
 
 /// As `tap_settle` from the layer after a tap on `col`, but one state after the other.
@@ -328,29 +418,39 @@ fn settle_by_state(
     states: &TapStates,
     table: &TapTable,
     mut settled: Settled,
-    (mut layer, mut col): (TapLayer, usize),
+    (layer, mut col): (&mut TapLayer, usize),
 ) -> Settled {
     let mut last = &g.rows[settled.solved - 1];
+    let mut scratch = MaybeUninit::<TapLayer>::uninit();
+    let mut costs = TapCosts {
+        step: [0.0; STEP_CODES],
+        footswitch: [0.0; 4],
+        sideswitch: [0.0; 4],
+        has_footswitch: false,
+        has_doublestep: true,
+    };
+    let cur = layer;
     for row in &g.rows[settled.solved..] {
         if settled.shape.is_some() || !continues_run(row, last) {
             break;
         }
         let next_col = row.note_mask.trailing_zeros() as usize % SINGLE_COLS;
-        let costs = tap_costs(g.layout, next_col, row.second - last.second, false);
-        let entry = layer.slots.iter().zip(&layer.costs).take(layer.len);
+        fill_tap_costs(&mut costs, g.layout, next_col, row.second - last.second, false);
+        let entry = cur.slots().iter().zip(cur.costs());
         let from = entry.map(|(&slot, &cost)| {
             let slot = usize::from(slot) % SLOTS;
             let side = [LEFT_FOOT_MASK, RIGHT_FOOT_MASK][slot / FOOT_SLOTS];
             (TAP_SLOTS[col][slot].state, side, cost)
         });
-        let next = solve_layer(states, &costs, next_col, from);
+        let next = solve_layer(states, &costs, next_col, from, &mut scratch);
         settled.start = g.single_nodes.len();
-        push_layer(&mut g.single_nodes, next_col, &next, layer.len);
-        (layer, last, col) = (next, row, next_col);
-        settled.shape = tap_run::find_shape(table, col, &layer.slots[..layer.len]);
+        push_layer(&mut g.single_nodes, next_col, next, cur.len);
+        std::mem::swap(cur, next);
+        (last, col) = (row, next_col);
+        settled.shape = tap_run::find_shape(table, col, cur.slots());
         settled.solved += 1;
     }
-    store_costs(g, &layer);
+    store_costs(g, cur);
     settled
 }
 
@@ -373,21 +473,28 @@ pub(super) fn solve_taps(
     let numbers = g.single_table?;
     let after_live_hold = start > 0 && g.rows[start - 1].has_live_hold;
     let col = row.note_mask.trailing_zeros() as usize % SINGLE_COLS;
-    let costs = tap_costs(g.layout, col, elapsed, after_live_hold);
+    let mut costs = TapCosts {
+        step: [0.0; STEP_CODES],
+        footswitch: [0.0; 4],
+        sideswitch: [0.0; 4],
+        has_footswitch: false,
+        has_doublestep: true,
+    };
+    fill_tap_costs(&mut costs, g.layout, col, elapsed, after_live_hold);
+    let mut layer_buf = MaybeUninit::<TapLayer>::uninit();
     let entry = g.single_nodes[prev_start..].iter().zip(&g.prev_links);
-    let from = entry.map(|(&key, link)| {
-        let state = if start == 0 {
-            START
-        } else {
-            numbers.arrangement(key)
-        };
-        (state, repeatable_feet(key), link.cost)
-    });
-    let layer = solve_layer(states, &costs, col, from);
+    let layer = if start == 0 {
+        let from = entry.map(|(&key, link)| (START, repeatable_feet(key), link.cost));
+        solve_layer(states, &costs, col, from, &mut layer_buf)
+    } else {
+        let from =
+            entry.map(|(&key, link)| (numbers.arrangement(key), repeatable_feet(key), link.cost));
+        solve_layer(states, &costs, col, from, &mut layer_buf)
+    };
     let layer_start = g.single_nodes.len();
-    push_layer(&mut g.single_nodes, col, &layer, g.prev_links.len());
+    push_layer(&mut g.single_nodes, col, layer, g.prev_links.len());
 
-    let shape = tap_run::find_shape(table, col, &layer.slots[..layer.len]);
+    let shape = tap_run::find_shape(table, col, layer.slots());
     let mut settled = Settled {
         solved: start + 1,
         start: layer_start,
@@ -396,12 +503,12 @@ pub(super) fn solve_taps(
     let next = g.rows.get(start + 1);
     if shape.is_none() && next.is_some_and(|next| continues_run(next, &g.rows[start])) {
         settled = if let Some(settling) = g.settle_table {
-            tap_settle::settle_taps(g, table, settling, &layer, (col, start + 1))
+            tap_settle::settle_taps(g, table, settling, layer, (col, start + 1))
         } else {
             settle_by_state(g, states, table, settled, (layer, col))
         };
     } else {
-        store_costs(g, &layer);
+        store_costs(g, layer);
     }
     let Settled {
         solved,

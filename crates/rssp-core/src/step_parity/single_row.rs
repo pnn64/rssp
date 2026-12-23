@@ -241,7 +241,8 @@ fn build_table(
         // The start comes last. The other entries are filled in below.
         sources: [source(layout, 0, &START_BASE4, spin); ARRANGEMENTS + 1],
         results: std::array::from_fn(|columns| {
-            let id = u32::from(STATE_BASE4[columns].id) << ID_SHIFT;
+            let raw_id = STATE_BASE4[columns].id;
+            let id = u32::from(if raw_id == NO_ARRANGEMENT { 0 } else { raw_id }) << ID_SHIFT;
             [
                 facing[columns].to_bits(),
                 id | u32::from(spin[columns] >> 2),
@@ -514,8 +515,11 @@ fn relax<V: Lanes, const PLAIN: bool, const HOLDS: usize, const WIDTH: usize>(
         } else {
             table.arrangement(columns)
         };
-        let source = &table.sources[usize::from(id)];
-        let from = source.from.map(|from| usize::from(from) % SOURCES);
+        debug_assert!(usize::from(id) <= ARRANGEMENTS);
+        // SAFETY: `build_table` clamps unused `results` IDs to 0, so every key yields
+        // `id < ARRANGEMENTS`, and `START == ARRANGEMENTS < table.sources.len()`.
+        let source = unsafe { table.sources.get_unchecked(usize::from(id)) };
+        let from = source.from;
         let Stepped { repeats, sides } = STEPPED[(key >> MOVED_SHIFT) as usize];
         let (repeats, sides_moved) = (usize::from(repeats) % 4, usize::from(sides) % 4);
         let switches: [&[u32; 4]; HOLDS] =
@@ -584,10 +588,10 @@ fn relax<V: Lanes, const PLAIN: bool, const HOLDS: usize, const WIDTH: usize>(
                 cost = cost.add(V::splat_cost(costs.missed_footswitch).without(not_jacked));
             }
             let jack = V::splat_cost(costs.jack).and(one_side).without(not_jacked);
-            let mut reach = V::load(&row.reach[0][from[0]]);
-            for (by_column, &column) in row.reach.iter().zip(&from).skip(1) {
-                reach = reach.add(V::load(&by_column[column]));
-            }
+            let reach = V::load(&row.reach[0][usize::from(from[0]) % SOURCES])
+                .add(V::load(&row.reach[1][usize::from(from[1]) % SOURCES]))
+                .add(V::load(&row.reach[2][usize::from(from[2]) % SOURCES]))
+                .add(V::load(&row.reach[3][usize::from(from[3]) % SOURCES]));
             let totals = V::splat_cost(initial_cost).add(cost.add(jack).add(reach));
             let mut keys = result.without(V::splat(SPIN_MASK)).or(columns).or(moved);
             if !PLAIN {
@@ -596,10 +600,9 @@ fn relax<V: Lanes, const PLAIN: bool, const HOLDS: usize, const WIDTH: usize>(
 
             // Ordered as by `rank_cost`.
             let ranks = totals.above(V::splat(index as u32));
-            let results = keys.shift_down(ID_SHIFT).and(V::splat(RESULTS as u32 - 1));
-            let edges = keys.store().into_iter().zip(results.store()).zip(ranks);
-            for ((key, result), rank) in edges.take(lanes_left.min(LANES)) {
-                let found = &mut work.found[result as usize % RESULTS];
+            let edges = keys.store().into_iter().zip(ranks);
+            for (key, rank) in edges.take(lanes_left.min(LANES)) {
+                let found = &mut work.found[(key >> ID_SHIFT) as usize & (RESULTS - 1)];
                 let is_new = *found == VACANT;
                 let state = if is_new { len } else { usize::from(*found) } % MAX_STATES;
                 *found = state as u16;

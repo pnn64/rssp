@@ -476,7 +476,8 @@ define_patterns! {
 const PATTERN_DEF_COUNT: usize = 76;
 const PATTERN_STATE_COUNT: usize = 190;
 const PATTERN_OUTPUT_COUNT: usize = 167;
-const PATTERN_GOTO_LEN: usize = PATTERN_STATE_COUNT * AC_ALPHA;
+// Pad to 256 states so indexing by `u8 * 16 + (mask & 0x0f)` is statically in bounds.
+const PATTERN_GOTO_LEN: usize = 256 * AC_ALPHA;
 
 struct PatternDfa {
     goto: [u8; PATTERN_GOTO_LEN],
@@ -533,6 +534,7 @@ const fn pattern_finalize_output(
     output_ranges[state] = output_start as u16 | ((len as u16) << 8);
 }
 
+#[allow(clippy::too_many_lines)]
 const fn build_pattern_dfa(patterns: &[PatternDef]) -> PatternDfa {
     let mut goto = [u8::MAX; PATTERN_GOTO_LEN];
     let mut direct_heads = [u8::MAX; PATTERN_STATE_COUNT];
@@ -629,6 +631,17 @@ const fn build_pattern_dfa(patterns: &[PatternDef]) -> PatternDfa {
     assert!(direct_count == PATTERN_DEF_COUNT);
     assert!(state_count == PATTERN_STATE_COUNT);
     assert!(flat_len == PATTERN_OUTPUT_COUNT);
+    assert!(output_ranges[0] == 0);
+    let mut s = 0usize;
+    while s < PATTERN_STATE_COUNT {
+        assert!(goto[s * AC_ALPHA] == 0);
+        s += 1;
+    }
+    let mut pad = PATTERN_STATE_COUNT * AC_ALPHA;
+    while pad < PATTERN_GOTO_LEN {
+        goto[pad] = 0;
+        pad += 1;
+    }
     PatternDfa {
         goto,
         output_ranges,
@@ -868,19 +881,100 @@ pub fn analyze_patterns_from_rows_with_scratch(
     compiled: &CompiledCustomPatterns,
     custom_counts: &mut Vec<u32>,
 ) -> PatternAnalysis {
+    custom_counts.clear();
+    custom_counts.resize(compiled.patterns.len(), 0);
+    if custom_counts.is_empty() {
+        return analyze_default_patterns_from_rows(rows, mono_threshold);
+    }
+    analyze_all_patterns_from_rows(rows, mono_threshold, compiled, custom_counts)
+}
+
+#[inline(always)]
+fn finalize_pattern_counts(visits: &[u32; 256]) -> PatternCounts {
+    let mut detected_patterns = [0u32; PATTERN_COUNT];
+    let outputs = PATTERN_DFA.output_states.iter();
+    for (&state, &id) in outputs.zip(&PATTERN_DFA.flat_outputs) {
+        detected_patterns[usize::from(id)] += visits[usize::from(state)];
+    }
+    detected_patterns
+}
+
+fn analyze_default_patterns_from_rows(
+    rows: &[[u8; 4]],
+    mono_threshold: usize,
+) -> PatternAnalysis {
     let mut state = 0u8;
     // Room for every `u8`. Matches are added up from these once all rows are read.
     let mut visits = [0u32; 256];
-    custom_counts.clear();
-    custom_counts.resize(compiled.patterns.len(), 0);
+    let mut anchors = [0u32; 4];
+    let mut last_masks = 0u64;
+    let mut facing = FacingCounter::new(mono_threshold, rows.len());
+    let goto = &PATTERN_DFA.goto;
+
+    let (chunks, tail) = rows.as_chunks::<MASK_ROWS>();
+    for chunk in chunks {
+        let masks = note_masks(chunk);
+        // Lanes with notes in every other row, by the last of three.
+        let anchored = masks & (masks << 8 | last_masks >> 56) & (masks << 16 | last_masks >> 48);
+        last_masks = masks;
+        if anchored != 0 {
+            for (rows, new) in anchors.iter_mut().zip(rows_by_lane(anchored)) {
+                *rows += new;
+            }
+        }
+
+        let mut left = masks;
+        for _ in 0..MASK_ROWS {
+            let mask = (left & 0x0f) as u8;
+            left >>= 4;
+            state = goto[usize::from(state) * AC_ALPHA + usize::from(mask)];
+            visits[usize::from(state)] += 1;
+            facing.push(mask);
+        }
+    }
+
+    if !tail.is_empty() {
+        let masks = note_masks(tail);
+        let anchored = masks & (masks << 8 | last_masks >> 56) & (masks << 16 | last_masks >> 48);
+        if anchored != 0 {
+            for (rows, new) in anchors.iter_mut().zip(rows_by_lane(anchored)) {
+                *rows += new;
+            }
+        }
+        let mut left = masks;
+        for _ in 0..tail.len() {
+            let mask = (left & 0x0f) as u8;
+            left >>= 4;
+            state = goto[usize::from(state) * AC_ALPHA + usize::from(mask)];
+            visits[usize::from(state)] += 1;
+            facing.push(mask);
+        }
+    }
+
+    PatternAnalysis {
+        detected_patterns: finalize_pattern_counts(&visits),
+        anchors: anchors.into(),
+        facing_steps: facing.finish(),
+        custom_patterns: Vec::new(),
+    }
+}
+
+#[inline(never)]
+fn analyze_all_patterns_from_rows(
+    rows: &[[u8; 4]],
+    mono_threshold: usize,
+    compiled: &CompiledCustomPatterns,
+    custom_counts: &mut [u32],
+) -> PatternAnalysis {
+    let mut state = 0u8;
+    let mut visits = [0u32; 256];
     let mut custom_state = 0u32;
     let mut anchors = [0u32; 4];
     let mut last_masks = 0u64;
-    let mut facing = FacingCounter::new(mono_threshold);
+    let mut facing = FacingCounter::new(mono_threshold, rows.len());
 
     for rows in rows.chunks(MASK_ROWS) {
         let masks = note_masks(rows);
-        // Lanes with notes in every other row, by the last of three.
         let anchored = masks & (masks << 8 | last_masks >> 56) & (masks << 16 | last_masks >> 48);
         last_masks = masks;
         if anchored != 0 {
@@ -893,32 +987,24 @@ pub fn analyze_patterns_from_rows_with_scratch(
         for _ in rows {
             let mask = (left & 0x0f) as u8;
             left >>= 4;
-            state = PATTERN_DFA.goto[state as usize * AC_ALPHA + usize::from(mask)];
+            state = PATTERN_DFA.goto[usize::from(state) * AC_ALPHA + usize::from(mask)];
             visits[usize::from(state)] += 1;
             facing.push(mask);
         }
 
-        if !custom_counts.is_empty() {
-            let mut left = masks;
-            for _ in rows {
-                let sym = (left & 0x0f) as usize;
-                left >>= 4;
-                custom_state = compiled.dfa.goto[custom_state as usize * AC_ALPHA + sym];
-                for &id in ac_output_slice(&compiled.dfa, custom_state) {
-                    custom_counts[id] += 1;
-                }
+        let mut left = masks;
+        for _ in rows {
+            let sym = (left & 0x0f) as usize;
+            left >>= 4;
+            custom_state = compiled.dfa.goto[custom_state as usize * AC_ALPHA + sym];
+            for &id in ac_output_slice(&compiled.dfa, custom_state) {
+                custom_counts[id] += 1;
             }
         }
     }
 
-    let mut detected_patterns = [0u32; PATTERN_COUNT];
-    let outputs = PATTERN_DFA.output_states.iter();
-    for (&state, &id) in outputs.zip(&PATTERN_DFA.flat_outputs) {
-        detected_patterns[usize::from(id)] += visits[usize::from(state)];
-    }
-
     PatternAnalysis {
-        detected_patterns,
+        detected_patterns: finalize_pattern_counts(&visits),
         anchors: anchors.into(),
         facing_steps: facing.finish(),
         custom_patterns: custom_pattern_summaries(compiled, custom_counts.iter().copied()),
@@ -986,25 +1072,28 @@ const FOOT_MASK: u8 = 0b11;
 
 // Counts the arrows in runs that turn one way. A run ends at a turn the other way,
 // at a row that is not a single arrow, or where the feet cannot alternate. All rows of
-// a run are arrows, so their number follows from where it began.
+// a run are arrows, so their number is tracked directly as `run_len`.
 struct FacingCounter {
     // Arrows of the finished runs by facing. The first holds runs that never turned and
     // rows that finish none, and means nothing.
     finished: [u32; 4],
     state: u16,
-    row: usize,
-    run_start: usize,
-    mono_threshold: usize,
+    run_len: u32,
+    mono_threshold: u32,
 }
 
 impl FacingCounter {
-    const fn new(mono_threshold: usize) -> Self {
+    const fn new(mono_threshold: usize, max_rows: usize) -> Self {
+        let clamped = if mono_threshold > max_rows {
+            u32::MAX
+        } else {
+            mono_threshold as u32
+        };
         Self {
             finished: [0; 4],
             state: 0,
-            row: 0,
-            run_start: 0,
-            mono_threshold,
+            run_len: 0,
+            mono_threshold: clamped,
         }
     }
 
@@ -1013,21 +1102,15 @@ impl FacingCounter {
     fn push(&mut self, mask: u8) {
         let step = &FACING_STEPS[usize::from(self.state | u16::from(mask)) % FACING_STEPS.len()];
         self.finish_run(step.finishes);
-        self.run_start = if step.restarts {
-            self.row
-        } else {
-            self.run_start
-        };
-        self.row += 1;
+        self.run_len = if step.restarts { 1 } else { self.run_len + 1 };
         self.state = step.next;
     }
 
     // Runs rarely finish; add without branching.
     #[inline(always)]
     fn finish_run(&mut self, facing: u8) {
-        let count = self.row - self.run_start;
-        let counted = if count >= self.mono_threshold {
-            count as u32
+        let counted = if self.run_len >= self.mono_threshold {
+            self.run_len
         } else {
             0
         };
@@ -1143,7 +1226,7 @@ const FOOT_TABLE: [[u8; 5]; 3] = build_foot_table();
 
 #[must_use]
 pub fn count_facing_steps(bitmasks: &[u8], mono_threshold: usize) -> (u32, u32) {
-    let mut counter = FacingCounter::new(mono_threshold);
+    let mut counter = FacingCounter::new(mono_threshold, bitmasks.len());
     for &mask in bitmasks {
         // Masks wider than four lanes are not a single arrow.
         counter.push(if mask < 16 { mask } else { 0 });

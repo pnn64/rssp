@@ -26,6 +26,7 @@ use super::{
     FOOT_MASKS, LayerLink, Row, SINGLE_COLS, SINGLE_PRED_SHIFT, SLOW_FOOTSWITCH_IGNORE,
     StepParityGenerator, TAP_FEET, foot_idx, is_within, tap_footswitch_cost,
 };
+use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
 // Slots are `toe * LANES + foot * SINGLE_COLS + heel`, by the foot that tapped and the
@@ -256,13 +257,14 @@ fn merge_heels<V: Lanes>(edges: Edges<V>, on_last: V, on_col: V) -> Edges<V> {
 /// close to random, so it only decides on places in memory.
 #[inline(always)]
 fn settle_tap<V: Lanes>(
-    layer: &Layer<V>,
+    layer: &mut Layer<V>,
     (last, col): (usize, usize),
     fixed: &Move,
     tap: &TapMove,
     elapsed: f32,
-) -> (Layer<V>, Won) {
-    let Layer { costs, tags } = layer;
+) -> Won {
+    let costs = &layer.costs;
+    let tags = layer.tags;
     let (all, absent) = (V::splat(ALL), V::splat_cost(f32::INFINITY));
     let (on_last, on_col) = (V::load(&ON.0[last]), V::load(&ON.0[col]));
     let same_step = V::splat_cost(tap.same_step(elapsed));
@@ -304,12 +306,11 @@ fn settle_tap<V: Lanes>(
         tags_at(lowest, cross[2], tags[2]),
         tags_at(lowest, cross[3], tags[3]),
     ]);
-    let crossed_won = equal_bits(tags, from);
+    let crossed_won = equal_bits(&tags, from);
     let (mut crossed, from) = (lowest.swap_halves(), from.swap_halves());
-    let mut first = lowest_tag(*tags).swap_halves();
+    let mut first = lowest_tag(tags).swap_halves();
 
     let stayed_won;
-    let mut new;
     if tap.repeats {
         // Only the state with nothing but the tapping foot has other edges into it, and
         // what stays there wins if marked.
@@ -318,10 +319,8 @@ fn settle_tap<V: Lanes>(
         stayed_won = tags[col].equals(won).mask_bits() << (col * LANES);
         crossed = lower;
         first = first.least(tags[col]);
-        new = Layer {
-            costs: same,
-            tags: *tags,
-        };
+        layer.costs = same;
+        layer.tags = tags;
     } else {
         // Parts of the other foot on the tapped column are gone, as are those that
         // were on none, which the previous column stood for.
@@ -333,13 +332,11 @@ fn settle_tap<V: Lanes>(
             first: tags[last].least(tags[col]),
         };
         let without_toe = merge_heels(without_toe, on_last, on_col);
-        new = Layer {
-            costs: [absent; SINGLE_COLS],
-            tags: [all; SINGLE_COLS],
-        };
-        let mut bits = equal_bits_at(tags, last, without_toe.from);
-        bits |= equal_bits_at(tags, col, without_toe.from);
-        (new.costs[col], new.tags[col]) = (without_toe.costs, without_toe.first);
+        layer.costs[last] = absent;
+        layer.tags[last] = all;
+        let mut bits = equal_bits_at(&tags, last, without_toe.from);
+        bits |= equal_bits_at(&tags, col, without_toe.from);
+        (layer.costs[col], layer.tags[col]) = (without_toe.costs, without_toe.first);
         for toe in REST[last][col] {
             let toe = usize::from(toe) % SINGLE_COLS;
             let edges = Edges {
@@ -348,18 +345,18 @@ fn settle_tap<V: Lanes>(
                 first: tags[toe],
             };
             let edges = merge_heels(edges, on_last, on_col);
-            bits |= equal_bits_at(tags, toe, edges.from);
-            (new.costs[toe], new.tags[toe]) = (edges.costs, edges.first);
+            bits |= equal_bits_at(&tags, toe, edges.from);
+            (layer.costs[toe], layer.tags[toe]) = (edges.costs, edges.first);
         }
         stayed_won = bits;
     }
-    new.costs[col] = new.costs[col].or_else(on_last, crossed);
-    new.tags[col] = new.tags[col].or_else(on_last, first);
+    layer.costs[col] = layer.costs[col].or_else(on_last, crossed);
+    layer.tags[col] = layer.tags[col].or_else(on_last, first);
     let foot = V::load(&FOOT);
-    for tags in &mut new.tags {
+    for tags in &mut layer.tags {
         *tags = tags.shift_up::<1>().or(foot);
     }
-    (new, [crossed_won, stayed_won])
+    [crossed_won, stayed_won]
 }
 
 #[inline(always)]
@@ -457,23 +454,23 @@ fn settle<V: Lanes>(
         tags: load_all(&tags),
     };
 
-    let mut words = [[0; 2]; MAX_ROWS];
+    let mut words = [MaybeUninit::<Won>::uninit(); MAX_ROWS];
     let mut last = &g.rows[start - 1];
     let mut solved = start;
     let mut shape = None;
     let mut settled = None;
-    for (row, words) in g.rows[start..].iter().zip(&mut words) {
+    for (row, word) in g.rows[start..].iter().zip(&mut words) {
         if !continues_run(row, last) {
             break;
         }
         let next = row.note_mask.trailing_zeros() as usize % SINGLE_COLS;
-        (layer, *words) = settle_tap(
-            &layer,
+        word.write(settle_tap(
+            &mut layer,
             (col, next),
             &table.0[col][next],
             runs.tap(col, next),
             row.second - last.second,
-        );
+        ));
         (last, col) = (row, next);
         solved += 1;
         settled = settled_order(&layer, col);
@@ -487,12 +484,14 @@ fn settle<V: Lanes>(
 
     // Backtracking needs the number of rows to find the layer before them.
     let len = solved - start;
+    // SAFETY: the loop wrote the first `len` entries of `words`.
+    let words = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<Won>(), len) };
     let order = settled.unwrap_or_else(|| order(&layer));
     let slots = order.slots[..order.len].iter();
     let slots = slots.map(|&slot| usize::from(slot) % SLOTS);
     let nodes = &mut g.single_nodes;
     nodes.reserve(2 * len + 1 + order.len);
-    nodes.extend(words[..len].iter().flatten());
+    nodes.extend(words.iter().flatten());
     nodes.push(len as u32);
     let layer_start = nodes.len();
     nodes.extend(slots.clone().enumerate().map(|(rank, slot)| {

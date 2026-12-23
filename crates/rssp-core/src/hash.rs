@@ -2,6 +2,8 @@
 // the unrolled rounds reviewable.
 #![allow(clippy::many_single_char_names)]
 
+use std::mem::MaybeUninit;
+
 const SHA1_INIT: [u32; 5] = [
     0x6745_2301,
     0xefcd_ab89,
@@ -19,14 +21,14 @@ const STREAM_BUFFER_LEN: usize = 8 * 1024;
 /// Includes 8 KiB of inline staging storage, initialized once when scratch is created.
 pub struct NoteHashScratch {
     rows: NoteHashRows,
-    staging: [u8; STREAM_BUFFER_LEN],
+    staging: [MaybeUninit<u8>; STREAM_BUFFER_LEN],
 }
 
 impl Default for NoteHashScratch {
     fn default() -> Self {
         Self {
             rows: NoteHashRows::Empty,
-            staging: [0; STREAM_BUFFER_LEN],
+            staging: [MaybeUninit::uninit(); STREAM_BUFFER_LEN],
         }
     }
 }
@@ -46,12 +48,12 @@ struct Sha1Stream<'a> {
     block: [u8; 64],
     block_len: usize,
     total_len: usize,
-    staging: &'a mut [u8; STREAM_BUFFER_LEN],
+    staging: &'a mut [MaybeUninit<u8>; STREAM_BUFFER_LEN],
     staging_len: usize,
 }
 
 impl<'a> Sha1Stream<'a> {
-    fn new(staging: &'a mut [u8; STREAM_BUFFER_LEN]) -> Self {
+    fn new(staging: &'a mut [MaybeUninit<u8>; STREAM_BUFFER_LEN]) -> Self {
         // Only staging[..staging_len] is read, so previous chart bytes need no clearing.
         Self {
             state: SHA1_INIT,
@@ -74,9 +76,80 @@ impl<'a> Sha1Stream<'a> {
         if bytes.len() > self.staging.len() - self.staging_len {
             self.flush();
         }
-        let end = self.staging_len + bytes.len();
-        self.staging[self.staging_len..end].copy_from_slice(bytes);
-        self.staging_len = end;
+        // SAFETY: `bytes.len() <= self.staging.len() - self.staging_len`, and
+        // `MaybeUninit<u8>` has the exact layout of `u8`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.staging.as_mut_ptr().cast::<u8>().add(self.staging_len),
+                bytes.len(),
+            );
+        }
+        self.staging_len += bytes.len();
+    }
+
+    #[inline(always)]
+    fn write_measure<const LANES: usize>(
+        &mut self,
+        measure: &[[u8; LANES]],
+        separator: bool,
+        pending_newline: &mut bool,
+    ) {
+        let max_bytes = measure.len() * (LANES + 1) + usize::from(separator) * 2;
+        if max_bytes > self.staging.len() - self.staging_len {
+            self.flush();
+        }
+        if max_bytes <= self.staging.len() {
+            // SAFETY: `self.staging_len + max_bytes <= STREAM_BUFFER_LEN` and at most
+            // `max_bytes` bytes are written below.
+            unsafe {
+                let base = self.staging.as_mut_ptr().cast::<u8>();
+                let mut dst = base.add(self.staging_len);
+                if let Some((first, rest)) = measure.split_first() {
+                    if *pending_newline {
+                        *dst = b'\n';
+                        dst = dst.add(1);
+                    }
+                    std::ptr::copy_nonoverlapping(first.as_ptr(), dst, LANES);
+                    dst = dst.add(LANES);
+                    for row in rest {
+                        *dst = b'\n';
+                        std::ptr::copy_nonoverlapping(row.as_ptr(), dst.add(1), LANES);
+                        dst = dst.add(LANES + 1);
+                    }
+                    if separator {
+                        *dst = b'\n';
+                        *dst.add(1) = b',';
+                        dst = dst.add(2);
+                    }
+                    *pending_newline = true;
+                } else if separator {
+                    if *pending_newline {
+                        *dst = b'\n';
+                        dst = dst.add(1);
+                    }
+                    *dst = b',';
+                    dst = dst.add(1);
+                    *pending_newline = true;
+                }
+                self.staging_len = dst.offset_from(base) as usize;
+            }
+            return;
+        }
+        for row in measure {
+            if *pending_newline {
+                self.write(b"\n");
+            }
+            self.write(row);
+            *pending_newline = true;
+        }
+        if separator {
+            if *pending_newline {
+                self.write(b"\n");
+            }
+            self.write(b",");
+            *pending_newline = true;
+        }
     }
 
     #[inline(always)]
@@ -84,12 +157,11 @@ impl<'a> Sha1Stream<'a> {
         if self.staging_len == 0 {
             return;
         }
-        sha1_update(
-            &mut self.state,
-            &mut self.block,
-            &mut self.block_len,
-            &self.staging[..self.staging_len],
-        );
+        // SAFETY: `staging[..self.staging_len]` was initialized before `staging_len` grew.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.staging.as_ptr().cast::<u8>(), self.staging_len)
+        };
+        sha1_update(&mut self.state, &mut self.block, &mut self.block_len, bytes);
         self.total_len += self.staging_len;
         self.staging_len = 0;
     }
@@ -573,7 +645,7 @@ pub fn compute_note_data_hash_with_scratch(
         note_data: &[u8],
         normalized_bpms: &str,
         rows: &mut Vec<[u8; LANES]>,
-        staging: &mut [u8; STREAM_BUFFER_LEN],
+        staging: &mut [MaybeUninit<u8>; STREAM_BUFFER_LEN],
     ) -> String {
         let mut stream = Sha1Stream::new(staging);
         let mut pending_newline = false;
@@ -582,20 +654,7 @@ pub fn compute_note_data_hash_with_scratch(
             note_data,
             rows,
             |_, measure, separator| {
-                for row in measure {
-                    if pending_newline {
-                        stream.write(b"\n");
-                    }
-                    stream.write(row);
-                    pending_newline = true;
-                }
-                if separator {
-                    if pending_newline {
-                        stream.write(b"\n");
-                    }
-                    stream.write(b",");
-                    pending_newline = true;
-                }
+                stream.write_measure(measure, separator, &mut pending_newline);
             },
         );
 
@@ -784,7 +843,7 @@ mod tests {
                 super::STREAM_BUFFER_LEN,
                 super::STREAM_BUFFER_LEN + 1,
             ] {
-                let mut staging = [0; super::STREAM_BUFFER_LEN];
+                let mut staging = [super::MaybeUninit::uninit(); super::STREAM_BUFFER_LEN];
                 let mut stream = super::Sha1Stream::new(&mut staging);
                 for chunk in data.chunks(size) {
                     stream.write(chunk);

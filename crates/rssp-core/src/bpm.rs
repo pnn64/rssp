@@ -85,7 +85,11 @@ pub(crate) fn parse_beat_or_row(raw: &str) -> Option<f64> {
 
 #[must_use]
 pub fn normalize_float_digits(param: &str) -> String {
-    let mut out = String::with_capacity(param.len());
+    if param.is_empty() {
+        return String::new();
+    }
+    let must_grow = param.len() < 11 && param.contains('=');
+    let mut out = String::with_capacity(if must_grow { 16 } else { param.len() });
     for entry in param.split(',') {
         let t = entry.trim();
         if t.is_empty() {

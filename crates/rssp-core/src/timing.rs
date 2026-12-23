@@ -2140,9 +2140,16 @@ impl<'a> BeatTimeCursorF32<'a> {
 // compile to vectors.
 #[inline(always)]
 fn fill_times(rows: &[i32], seconds: &mut [f32], origin: i32, start: f32, bps: f32, offset: f64) {
-    for (second, &row) in seconds.iter_mut().zip(rows) {
-        let elapsed = note_row_to_beat_f32(row - origin) / bps;
-        *second = (f64::from(start + elapsed) - offset) as f32;
+    if offset == 0.0 {
+        for (second, &row) in seconds.iter_mut().zip(rows) {
+            let elapsed = note_row_to_beat_f32(row - origin) / bps;
+            *second = start + elapsed;
+        }
+    } else {
+        for (second, &row) in seconds.iter_mut().zip(rows) {
+            let elapsed = note_row_to_beat_f32(row - origin) / bps;
+            *second = (f64::from(start + elapsed) - offset) as f32;
+        }
     }
 }
 

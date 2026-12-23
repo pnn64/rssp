@@ -196,11 +196,13 @@ fn row_map_probe<const COLS: usize, const LAYER_LOCAL: bool>(
     map: &RowStateMap,
     key: u32,
 ) -> RowMapProbe {
-    debug_assert!(map.mask != 0);
+    debug_assert!(map.mask != 0 && map.mask < map.entries.len());
     let hash = row_map_hash_for_key::<COLS>(key);
     let mut idx = hash & map.mask;
     loop {
-        let entry = &map.entries[idx];
+        // SAFETY: `row_map_reset` sets `map.mask = need - 1` where `need <= map.entries.len()`
+        // is a power of two, so `idx & map.mask < map.entries.len()`.
+        let entry = unsafe { map.entries.get_unchecked(idx) };
         let meta = entry.meta;
         if meta >> row_map_val_bits::<COLS, LAYER_LOCAL>() != map.epoch {
             return RowMapProbe::Vacant(idx);
@@ -221,7 +223,8 @@ fn row_map_insert_at<const COLS: usize, const LAYER_LOCAL: bool>(
 ) {
     debug_assert!(idx < map.entries.len());
     debug_assert!(val <= row_map_val_mask::<COLS, LAYER_LOCAL>() as usize);
-    let entry = &mut map.entries[idx];
+    // SAFETY: `idx` came from `row_map_probe`, which guarantees `idx <= map.mask < entries.len()`.
+    let entry = unsafe { map.entries.get_unchecked_mut(idx) };
     entry.key = key;
     entry.meta = (map.epoch << row_map_val_bits::<COLS, LAYER_LOCAL>()) | val as u32;
 }
@@ -355,8 +358,8 @@ fn layout_new(points: &[StagePoint], up_mask: u8, down_mask: u8, side_mask: u8) 
             if ndy <= 0.0 {
                 ym = -ym;
             }
-            facing_x_penalty[idx] = facing_penalty(xm);
-            facing_y_penalty[idx] = facing_penalty(ym);
+            facing_x_penalty[idx] = facing_penalty(xm) * FACING_WEIGHT;
+            facing_y_penalty[idx] = facing_penalty(ym) * FACING_WEIGHT;
         }
     }
 
@@ -413,16 +416,20 @@ const fn layout_movement_cost(layout: &StageLayout, c1: usize, c2: usize) -> f32
 
 #[inline(always)]
 const fn layout_pair_idx(layout: &StageLayout, left: i8, right: i8) -> usize {
-    let max = layout.cols as usize;
-    let l = if left == INVALID_COLUMN {
-        max
+    let max = if (layout.cols as usize) < MAX_COLUMNS {
+        layout.cols as usize
     } else {
-        left as usize
+        MAX_COLUMNS
     };
-    let r = if right == INVALID_COLUMN {
+    let l = if left < 0 {
         max
     } else {
-        right as usize
+        (left as usize) & (MAX_COLUMNS - 1)
+    };
+    let r = if right < 0 {
+        max
+    } else {
+        (right as usize) & (MAX_COLUMNS - 1)
     };
     l * PAIR_STRIDE + r
 }
@@ -463,14 +470,15 @@ struct IntermediateNoteData {
     second: f32,
 }
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Row {
     second: f32,
     beat: f32,
     note_count: u8,
     note_mask: u8,
-    tech_mask: u8,
     hold_mask: u8,
+    tech_mask: u8,
     mine_mask: u8,
     mine_i32_mask: u8,
     fake_mine_mask: u8,
@@ -723,10 +731,96 @@ fn calc_twisted_foot_cost(layout: &StageLayout, hit: [i8; NUM_FEET]) -> f32 {
     }
 }
 
-fn calc_facing_cost(layout: &StageLayout, result: &State) -> f32 {
-    let get = |f: Foot| result.where_the_feet_are[foot_idx(f)];
-    let (lh, mut lt) = (get(Foot::LeftHeel), get(Foot::LeftToe));
-    let (rh, mut rt) = (get(Foot::RightHeel), get(Foot::RightToe));
+#[inline(always)]
+fn feet_word8(key: u32) -> u32 {
+    let lower = &STATE_BASE4[key as usize & (SINGLE_STATE_COUNT - 1)].where_the_feet_are;
+    let upper = &STATE_BASE4[(key as usize >> 12) & (SINGLE_STATE_COUNT - 1)].where_the_feet_are;
+    debug_assert!((1..NUM_FEET).all(|f| lower[f] == INVALID_COLUMN || upper[f] == INVALID_COLUMN));
+    let lo = u32::from_le_bytes([
+        lower[1].cast_unsigned(),
+        lower[2].cast_unsigned(),
+        lower[3].cast_unsigned(),
+        lower[4].cast_unsigned(),
+    ]);
+    let hi = u32::from_le_bytes([
+        upper[1].cast_unsigned(),
+        upper[2].cast_unsigned(),
+        upper[3].cast_unsigned(),
+        upper[4].cast_unsigned(),
+    ]);
+    // Each valid foot appears in at most one half: `0..=3` in `lo` with `0xff` in `hi`,
+    // `0..=3` in `hi` (becoming `4..=7` via `| 4`) with `0xff` in `lo`, or `0xff` in both.
+    lo & (hi | 0x0404_0404)
+}
+
+#[inline(always)]
+fn feet_from_key8(key: u32) -> [i8; NUM_FEET] {
+    let [lh, lt, rh, rt] = feet_word8(key).to_le_bytes();
+    [
+        INVALID_COLUMN,
+        lh.cast_signed(),
+        lt.cast_signed(),
+        rh.cast_signed(),
+        rt.cast_signed(),
+    ]
+}
+
+#[inline(always)]
+fn feet_slots8(key: u32) -> [usize; 4] {
+    #[inline(always)]
+    const fn to_slot(b: u8) -> usize {
+        // `0..=7` maps to `0..=7`; `0xff` (`INVALID_COLUMN`) maps to `7 + 1 = 8`.
+        // Sum of `0..=7` and `0..=1` is statically bounded to `0..=8`.
+        (b & 7) as usize + (b >> 7) as usize
+    }
+    let [lh, lt, rh, rt] = feet_word8(key).to_le_bytes();
+    [to_slot(lh), to_slot(lt), to_slot(rh), to_slot(rt)]
+}
+
+#[inline(always)]
+fn facing_and_spin8(layout: &StageLayout, key: u32) -> (f32, u8) {
+    debug_assert_eq!(layout.cols as usize, MAX_COLUMNS);
+    let [lh, mut lt, rh, mut rt] = feet_slots8(key);
+    if lt == MAX_COLUMNS {
+        lt = lh;
+    }
+    if rt == MAX_COLUMNS {
+        rt = rh;
+    }
+    let left_idx = lh * PAIR_STRIDE + lt;
+    let right_idx = rh * PAIR_STRIDE + rt;
+    let heel_idx = lh * PAIR_STRIDE + rh;
+    let toe_idx = lt * PAIR_STRIDE + rt;
+    let heel_facing = layout.facing_x_penalty[heel_idx];
+    let toe_facing = layout.facing_x_penalty[toe_idx];
+    let left_facing = layout.facing_y_penalty[left_idx];
+    let right_facing = layout.facing_y_penalty[right_idx];
+    let facing = heel_facing + toe_facing + left_facing + right_facing;
+    let left = layout.avg_points[left_idx];
+    let right = layout.avg_points[right_idx];
+    let spin = if right.x >= left.x {
+        0
+    } else if right.y < left.y {
+        1
+    } else if right.y > left.y {
+        2
+    } else {
+        0
+    };
+    (facing, spin)
+}
+
+#[inline(always)]
+fn occupied_mask_from_key8(key: u32) -> u8 {
+    let lower = STATE_BASE4[key as usize & (SINGLE_STATE_COUNT - 1)].occupied_mask;
+    let upper = STATE_BASE4[(key as usize >> 12) & (SINGLE_STATE_COUNT - 1)].occupied_mask;
+    lower | upper << 4
+}
+
+#[inline(always)]
+fn calc_facing_cost_feet(layout: &StageLayout, feet: &[i8; NUM_FEET]) -> f32 {
+    let (lh, mut lt) = (feet[1], feet[2]);
+    let (rh, mut rt) = (feet[3], feet[4]);
 
     if lt == INVALID_COLUMN {
         lt = lh;
@@ -735,17 +829,21 @@ fn calc_facing_cost(layout: &StageLayout, result: &State) -> f32 {
         rt = rh;
     }
 
-    let heel_facing = layout_facing_x(layout, lh, rh) * FACING_WEIGHT;
-    let toe_facing = layout_facing_x(layout, lt, rt) * FACING_WEIGHT;
-    let left_facing = layout_facing_y(layout, lh, lt) * FACING_WEIGHT;
-    let right_facing = layout_facing_y(layout, rh, rt) * FACING_WEIGHT;
+    let heel_facing = layout_facing_x(layout, lh, rh);
+    let toe_facing = layout_facing_x(layout, lt, rt);
+    let left_facing = layout_facing_y(layout, lh, lt);
+    let right_facing = layout_facing_y(layout, rh, rt);
     heel_facing + toe_facing + left_facing + right_facing
 }
 
-fn spin_class(layout: &StageLayout, state: &State, toe_fallback: bool) -> u8 {
-    let get = |f: Foot| state.where_the_feet_are[foot_idx(f)];
-    let (lh, mut lt) = (get(Foot::LeftHeel), get(Foot::LeftToe));
-    let (rh, mut rt) = (get(Foot::RightHeel), get(Foot::RightToe));
+fn calc_facing_cost(layout: &StageLayout, result: &State) -> f32 {
+    calc_facing_cost_feet(layout, &result.where_the_feet_are)
+}
+
+#[inline(always)]
+fn spin_class_feet(layout: &StageLayout, feet: &[i8; NUM_FEET], toe_fallback: bool) -> u8 {
+    let (lh, mut lt) = (feet[1], feet[2]);
+    let (rh, mut rt) = (feet[3], feet[4]);
     if toe_fallback {
         if lt == INVALID_COLUMN {
             lt = lh;
@@ -765,6 +863,10 @@ fn spin_class(layout: &StageLayout, state: &State, toe_fallback: bool) -> u8 {
     } else {
         0
     }
+}
+
+fn spin_class(layout: &StageLayout, state: &State, toe_fallback: bool) -> u8 {
+    spin_class_feet(layout, &state.where_the_feet_are, toe_fallback)
 }
 
 #[inline(always)]
@@ -978,13 +1080,64 @@ fn fill_hold_ends<const LANES: usize>(
     let mut open = 0u8;
     let mut heads = [(0usize, 0i32, 0.0f32); MAX_COLUMNS];
 
-    for (idx, row) in rows.iter().enumerate() {
+    let mut idx = 0usize;
+    if LANES == 4 {
+        while idx + 4 <= rows.len() {
+            let p = rows[idx..idx + 4].as_flattened();
+            let w01 = u64::from_le_bytes(p[0..8].try_into().unwrap()) ^ BLANK_WORD;
+            let w23 = u64::from_le_bytes(p[8..16].try_into().unwrap()) ^ BLANK_WORD;
+            let any = w01 | w23;
+            if is_tap_word(any) {
+                if open != 0 && any != 0 {
+                    let collapsed = (any | (any >> 32)) & 0xffff_ffff;
+                    open &= !tap_columns(collapsed);
+                }
+                idx += 4;
+                continue;
+            }
+            for sub in 0..4 {
+                let r_idx = idx + sub;
+                let row = &rows[r_idx];
+                let word = row_word(row);
+                if is_tap_word(word) {
+                    open &= !tap_columns(word);
+                    continue;
+                }
+                let (row_i32, beat) = row_quantized(row_to_beat[r_idx]);
+                let mut mask = word_columns(word);
+                while mask != 0 {
+                    let c = mask.trailing_zeros() as usize;
+                    let bit = 1u8 << c;
+                    mask &= mask - 1;
+                    match row[c] {
+                        b'1' | b'L' | b'M' | b'F' => open &= !bit,
+                        b'2' | b'4' => {
+                            open |= bit;
+                            heads[c] = (out.len(), row_i32, beat);
+                            out.push(HOLD_END_NONE);
+                        }
+                        b'3' if open & bit != 0 => {
+                            let (head, start_row, start_beat) = heads[c];
+                            let len = (row_i32 - start_row) as f32 / ROWS_PER_BEAT as f32;
+                            out[head] = start_beat + len;
+                            open &= !bit;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            idx += 4;
+        }
+    }
+
+    for (off, row) in rows[idx..].iter().enumerate() {
+        let r_idx = idx + off;
         let word = row_word(row);
         if is_tap_word(word) {
             open &= !tap_columns(word);
             continue;
         }
-        let (row_i32, beat) = row_quantized(row_to_beat[idx]);
+        let (row_i32, beat) = row_quantized(row_to_beat[r_idx]);
         let mut mask = word_columns(word);
         while mask != 0 {
             let c = mask.trailing_zeros() as usize;
@@ -1064,6 +1217,68 @@ const fn take_row(filled: &mut u32) -> usize {
 impl RowBlock {
     #[inline(always)]
     fn read<const LANES: usize>(&mut self, rows: &[[u8; LANES]]) {
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        ))]
+        if LANES == 4 && rows.len() == ROW_BLOCK {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86 as simd;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64 as simd;
+            // SAFETY: SSE2 is enabled; `LANES == 4 && rows.len() == 16` gives 64 readable bytes,
+            // and `self.words` holds 16 `u64`s (128 bytes).
+            unsafe {
+                let src = rows.as_ptr().cast::<u8>();
+                let b0 = simd::_mm_set1_epi8(b'0'.cast_signed());
+                let zero = simd::_mm_setzero_si128();
+                let x0 = simd::_mm_xor_si128(simd::_mm_loadu_si128(src.cast()), b0);
+                let x1 = simd::_mm_xor_si128(simd::_mm_loadu_si128(src.add(16).cast()), b0);
+                let x2 = simd::_mm_xor_si128(simd::_mm_loadu_si128(src.add(32).cast()), b0);
+                let x3 = simd::_mm_xor_si128(simd::_mm_loadu_si128(src.add(48).cast()), b0);
+
+                let m0 = (!simd::_mm_movemask_ps(simd::_mm_castsi128_ps(simd::_mm_cmpeq_epi32(
+                    x0, zero,
+                )))
+                .cast_unsigned())
+                    & 0xf;
+                let m1 = (!simd::_mm_movemask_ps(simd::_mm_castsi128_ps(simd::_mm_cmpeq_epi32(
+                    x1, zero,
+                )))
+                .cast_unsigned())
+                    & 0xf;
+                let m2 = (!simd::_mm_movemask_ps(simd::_mm_castsi128_ps(simd::_mm_cmpeq_epi32(
+                    x2, zero,
+                )))
+                .cast_unsigned())
+                    & 0xf;
+                let m3 = (!simd::_mm_movemask_ps(simd::_mm_castsi128_ps(simd::_mm_cmpeq_epi32(
+                    x3, zero,
+                )))
+                .cast_unsigned())
+                    & 0xf;
+                let filled = m0 | (m1 << 4) | (m2 << 8) | (m3 << 12);
+                self.filled = filled;
+                if filled == 0 {
+                    self.is_taps = true;
+                    return;
+                }
+                let any = simd::_mm_or_si128(simd::_mm_or_si128(x0, x1), simd::_mm_or_si128(x2, x3));
+                let non_tap = simd::_mm_andnot_si128(simd::_mm_set1_epi8(1), any);
+                self.is_taps = simd::_mm_movemask_epi8(simd::_mm_cmpeq_epi8(non_tap, zero)) == 0xffff;
+
+                let dst = self.words.as_mut_ptr();
+                simd::_mm_storeu_si128(dst.cast(), simd::_mm_unpacklo_epi32(x0, zero));
+                simd::_mm_storeu_si128(dst.add(2).cast(), simd::_mm_unpackhi_epi32(x0, zero));
+                simd::_mm_storeu_si128(dst.add(4).cast(), simd::_mm_unpacklo_epi32(x1, zero));
+                simd::_mm_storeu_si128(dst.add(6).cast(), simd::_mm_unpackhi_epi32(x1, zero));
+                simd::_mm_storeu_si128(dst.add(8).cast(), simd::_mm_unpacklo_epi32(x2, zero));
+                simd::_mm_storeu_si128(dst.add(10).cast(), simd::_mm_unpackhi_epi32(x2, zero));
+                simd::_mm_storeu_si128(dst.add(12).cast(), simd::_mm_unpacklo_epi32(x3, zero));
+                simd::_mm_storeu_si128(dst.add(14).cast(), simd::_mm_unpackhi_epi32(x3, zero));
+                return;
+            }
+        }
         let mut filled = 0;
         let mut any = 0;
         for (index, (word, row)) in self.words.iter_mut().zip(rows).enumerate() {
@@ -2112,12 +2327,60 @@ impl RowAnnotation {
     }
 }
 
+#[cfg(test)]
 fn collect_annotations_in(
     rows: &[Row],
     keys: &[u32],
     layout: &StageLayout,
     out: &mut Vec<RowAnnotation>,
 ) -> TechCounts {
+    collect_annotations_with_table(rows, keys, layout, None, out)
+}
+
+#[inline(always)]
+const fn single_foot_array(col: usize, foot: Foot) -> [Foot; MAX_COLUMNS] {
+    let bytes = ((foot as u64) << ((col & (MAX_COLUMNS - 1)) * 8)).to_le_bytes();
+    // SAFETY: `Foot` is `#[repr(u8)]` with `Foot::None = 0`, so every byte in `bytes`
+    // is either `Foot::None` or `foot`, which is already a valid `Foot` discriminant.
+    unsafe { std::mem::transmute(bytes) }
+}
+
+#[inline(always)]
+const fn decode_tap_outcome(bits: u8) -> TechCounts {
+    let full = (bits & 1) as u32;
+    let half = ((bits >> 1) & 1) as u32;
+    let up = ((bits >> 2) & 1) as u32;
+    let down = ((bits >> 3) & 1) as u32;
+    let side = ((bits >> 4) & 1) as u32;
+    let double = ((bits >> 5) & 1) as u32;
+    let jacks = ((bits >> 6) & 1) as u32;
+    TechCounts {
+        crossovers: full + half,
+        half_crossovers: half,
+        full_crossovers: full,
+        footswitches: up + down,
+        up_footswitches: up,
+        down_footswitches: down,
+        sideswitches: side,
+        jacks,
+        brackets: 0,
+        doublesteps: double,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn collect_annotations_with_table(
+    rows: &[Row],
+    keys: &[u32],
+    layout: &StageLayout,
+    tap_tech: Option<&[u8]>,
+    out: &mut Vec<RowAnnotation>,
+) -> TechCounts {
+    const CROSSOVERS: u8 = 0b11;
+    const SWITCHES: u8 = 0b111 << 2;
+    const DOUBLESTEPS: u8 = 1 << 5;
+    const JACKS: u8 = 1 << 6;
+
     let n = rows.len();
     out.clear();
     if n == 0 || keys.len() != n {
@@ -2140,30 +2403,123 @@ fn collect_annotations_in(
         feet
     };
 
-    let mut prev_key = keys[0];
-    out.push(RowAnnotation {
-        beat: rows[0].beat,
-        second: rows[0].second,
-        column_mask: rows[0].tech_mask,
-        feet: feet_of(prev_key, rows[0].tech_mask),
+    let bits = (2 * layout_cols(layout)).trailing_zeros();
+    let table_len = 1usize << (3 * bits as usize);
+    let table_mask = table_len - 1;
+    let table = tap_tech.filter(|t| t.len() >= table_len);
+
+    let spare = &mut out.spare_capacity_mut()[..n];
+
+    let first_row = &rows[0];
+    let first_key = keys[0];
+    spare[0].write(RowAnnotation {
+        beat: first_row.beat,
+        second: first_row.second,
+        column_mask: first_row.tech_mask,
+        feet: feet_of(first_key, first_row.tech_mask),
         row_tech: TechCounts::default(),
     });
 
+    let mut window = 0usize;
+    let mut streak = 0usize;
+    if table.is_some() && first_row.note_count == 1 {
+        let col = first_row.tech_mask.trailing_zeros() as usize & (MAX_COLUMNS - 1);
+        let foot = ((first_key >> (3 * col)) & 0b111) as usize;
+        if foot & 1 != 0 {
+            window = 2 * col + (foot >> 1);
+            streak = 1;
+        }
+    }
+
     let mut prev_prev_pos = [INVALID_COLUMN; NUM_FEET];
-    let mut prev_pos = hit_positions(prev_key, &rows[0]);
+    let mut prev_pos = [INVALID_COLUMN; NUM_FEET];
+    let mut pos_valid = false;
 
     for i in 1..n {
         let (curr, prev) = (&rows[i], &rows[i - 1]);
         let curr_key = keys[i];
-        let curr_pos = hit_positions(curr_key, curr);
 
+        if let Some(tbl) = table
+            && curr.note_count == 1
+        {
+            let col = curr.tech_mask.trailing_zeros() as usize & (MAX_COLUMNS - 1);
+            let foot_bits = ((curr_key >> (3 * col)) & 0b111) as usize;
+            if foot_bits & 1 != 0 {
+                window = ((window << bits) | (2 * col + (foot_bits >> 1))) & table_mask;
+                streak += 1;
+                if streak >= 3 {
+                    // SAFETY: `table` was verified to have `len >= table_len` and
+                    // `window <= table_mask = table_len - 1`.
+                    let raw = unsafe { *tbl.get_unchecked(window) };
+                    let feet = single_foot_array(col, FOOT_FROM_KEY_BITS[foot_bits]);
+                    if raw == 0 {
+                        spare[i].write(RowAnnotation {
+                            beat: curr.beat,
+                            second: curr.second,
+                            column_mask: curr.tech_mask,
+                            feet,
+                            row_tech: TechCounts::default(),
+                        });
+                    } else {
+                        let allowed = if raw & !CROSSOVERS == 0 {
+                            CROSSOVERS
+                        } else {
+                            let elapsed = curr.second - prev.second;
+                            CROSSOVERS
+                                | if elapsed < FOOTSWITCH_CUTOFF {
+                                    SWITCHES
+                                } else {
+                                    0
+                                }
+                                | if elapsed < DOUBLESTEP_CUTOFF {
+                                    DOUBLESTEPS
+                                } else {
+                                    0
+                                }
+                                | if elapsed < JACK_CUTOFF { JACKS } else { 0 }
+                        };
+                        let filtered = raw & allowed;
+                        let tech = if filtered == 0 {
+                            TechCounts::default()
+                        } else {
+                            let t = decode_tap_outcome(filtered);
+                            counts += t;
+                            t
+                        };
+                        spare[i].write(RowAnnotation {
+                            beat: curr.beat,
+                            second: curr.second,
+                            column_mask: curr.tech_mask,
+                            feet,
+                            row_tech: tech,
+                        });
+                    }
+                    pos_valid = false;
+                    continue;
+                }
+            } else {
+                streak = 0;
+            }
+        } else {
+            streak = 0;
+        }
+
+        if !pos_valid {
+            prev_pos = hit_positions(keys[i - 1], prev);
+            prev_prev_pos = if i > 1 {
+                hit_positions(keys[i - 2], &rows[i - 2])
+            } else {
+                [INVALID_COLUMN; NUM_FEET]
+            };
+        }
+        let curr_pos = hit_positions(curr_key, curr);
         let mut tech = TechCounts::default();
         classify_row_tech(
             layout,
             curr,
             prev,
             curr_key,
-            prev_key,
+            keys[i - 1],
             &curr_pos,
             &prev_pos,
             &prev_prev_pos,
@@ -2172,7 +2528,7 @@ fn collect_annotations_in(
         );
         counts += tech;
 
-        out.push(RowAnnotation {
+        spare[i].write(RowAnnotation {
             beat: curr.beat,
             second: curr.second,
             column_mask: curr.tech_mask,
@@ -2182,9 +2538,11 @@ fn collect_annotations_in(
 
         prev_prev_pos = prev_pos;
         prev_pos = curr_pos;
-        prev_key = curr_key;
+        pos_valid = true;
     }
 
+    // SAFETY: every slot in `spare[0..n]` was written above.
+    unsafe { out.set_len(n) };
     counts
 }
 
@@ -2722,10 +3080,11 @@ pub fn analyze_and_annotate_timing_rows_known_holds_in<const LANES: usize>(
     ) {
         return TechCounts::default();
     }
-    collect_annotations_in(
+    collect_annotations_with_table(
         &scratch.generator.rows,
         chosen_keys(&scratch.generator),
         scratch.generator.layout,
+        Some(scratch.generator.tap_tech),
         out,
     )
 }
@@ -3314,5 +3673,92 @@ mod tests {
             &mut scratch,
         );
         assert_eq!(annotations, []);
+    }
+
+    #[test]
+    fn tabulated_annotations_match_general_classifier() {
+        let timing = basic_timing();
+        // Dance-single: runs of single taps mixed with jumps, jacks, crossovers, holds.
+        let single_rows: Vec<[u8; 4]> = [
+            *b"1000", *b"0100", *b"0010", *b"0001", *b"1000", *b"1000", *b"0010", *b"0100",
+            *b"0001", *b"1000", *b"1100", *b"0010", *b"0100", *b"1000", *b"0001", *b"0010",
+            *b"2000", *b"0100", *b"3001", *b"0010", *b"0100", *b"1000", *b"0001", *b"0010",
+        ]
+        .into_iter()
+        .collect();
+        let single_beats: Vec<f32> = (0..single_rows.len()).map(|i| i as f32 * 0.25).collect();
+        let cache4 = dance_single_cache();
+        let mut g4 = parity_gen(cache4, true);
+        let mut hold_ends4 = Vec::new();
+        assert!(parity_analyze_sparse::<4>(
+            &mut g4,
+            &mut hold_ends4,
+            &single_rows,
+            &single_beats,
+            &timing,
+            true,
+        ));
+        let keys4 = chosen_keys(&g4);
+        let mut general4 = Vec::new();
+        let mut tabulated4 = Vec::new();
+        let c_gen4 =
+            collect_annotations_with_table(&g4.rows, keys4, &cache4.layout, None, &mut general4);
+        let c_tab4 = collect_annotations_with_table(
+            &g4.rows,
+            keys4,
+            &cache4.layout,
+            Some(&cache4.tap_tech),
+            &mut tabulated4,
+        );
+        assert_eq!(c_tab4, c_gen4);
+        assert_eq!(tabulated4, general4);
+
+        // Dance-double: single taps crossing pads, jacks, jumps, holds.
+        let double_rows: Vec<[u8; 8]> = [
+            *b"10000000",
+            *b"01000000",
+            *b"00010000",
+            *b"00001000",
+            *b"00000100",
+            *b"00000010",
+            *b"00000001",
+            *b"00000001",
+            *b"00000100",
+            *b"00010000",
+            *b"00110000",
+            *b"00001000",
+            *b"00000010",
+            *b"00000001",
+            *b"00000100",
+            *b"00010000",
+        ]
+        .into_iter()
+        .collect();
+        let double_beats: Vec<f32> = (0..double_rows.len()).map(|i| i as f32 * 0.25).collect();
+        let cache8 = dance_double_cache();
+        let mut g8 = parity_gen(cache8, true);
+        let mut hold_ends8 = Vec::new();
+        assert!(parity_analyze_sparse::<8>(
+            &mut g8,
+            &mut hold_ends8,
+            &double_rows,
+            &double_beats,
+            &timing,
+            false,
+        ));
+        let keys8 = chosen_keys(&g8);
+        let mut general8 = Vec::new();
+        let mut tabulated8 = Vec::new();
+        let c_gen8 =
+            collect_annotations_with_table(&g8.rows, keys8, &cache8.layout, None, &mut general8);
+        let c_tab8 = collect_annotations_with_table(
+            &g8.rows,
+            keys8,
+            &cache8.layout,
+            Some(&cache8.tap_tech),
+            &mut tabulated8,
+        );
+        assert_eq!(c_tab8, c_gen8);
+        assert_eq!(tabulated8, general8);
     }
 }

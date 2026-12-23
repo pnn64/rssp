@@ -12,11 +12,17 @@ use super::{
     MISSED_FOOTSWITCH_WEIGHT, NUM_FEET, OTHER_FOOT_IDXS, PERM_TOTALS, RIGHT_FOOT_MASK, Row,
     RowCostCtx, RowMapProbe, SIDESWITCH_WEIGHT, SINGLE_STATE_COUNT, SLOW_BRACKET_THRESHOLD,
     SLOW_BRACKET_WEIGHT, SPIN_WEIGHT, START_BASE4, STATE_BASE4, StageLayout, StepParityGenerator,
-    TAP_FEET, calc_facing_cost, calc_twisted_foot_cost, foot_idx, layout_cols,
-    layout_hold_switch_cost, layout_movement_cost, parity_add_node, parity_set_pred,
-    parity_state_key, permute_row, row_map_insert_at, row_map_probe, spin_class, state_from_key,
-    state_new, tap_footswitch_cost, tap_jack_cost,
+    TAP_FEET, calc_twisted_foot_cost, facing_and_spin8, feet_from_key8, foot_idx, layout_cols,
+    layout_hold_switch_cost, occupied_mask_from_key8, parity_add_node, parity_set_pred,
+    parity_state_key, permute_row, row_map_insert_at, row_map_probe, spin_class_feet,
+    state_from_key, tap_footswitch_cost, tap_jack_cost,
 };
+#[cfg(not(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+)))]
+use super::layout_movement_cost;
+use std::mem::MaybeUninit;
 
 // Four feet over at least four columns allow at most 4! placements.
 const MAX_PLACEMENTS: usize = 24;
@@ -374,15 +380,15 @@ fn initial_new<const COLS: usize>(
         let class = spin_class4[columns as usize] & 0b11;
         (base.where_the_feet_are, base.spots, class)
     } else {
-        let state = if is_start {
-            state_new()
+        let feet = if is_start {
+            [0; NUM_FEET]
         } else {
-            state_from_key::<COLS>(key)
+            feet_from_key8(key)
         };
         let spots = STATE_BASE4[columns as usize & (SINGLE_STATE_COUNT - 1)].spots
             | STATE_BASE4[columns as usize >> 12].spots << 4;
-        let class = spin_class(g.layout, &state, false);
-        (state.where_the_feet_are, spots, class)
+        let class = spin_class_feet(g.layout, &feet, false);
+        (feet, spots, class)
     };
     let moved = (key >> 24 & 0x0f) as u8;
     let (left_clear, right_clear) = key_clears(columns);
@@ -444,6 +450,31 @@ pub(super) fn solve_row<const COLS: usize, const PLAIN: bool>(
         let to = mask.trailing_zeros() as usize % COLS;
         mask &= mask - 1;
         // Distances are symmetric, so this reads one contiguous table row.
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        ))]
+        {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86::{_mm_div_ps, _mm_loadu_ps, _mm_set1_ps, _mm_storeu_ps};
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64::{_mm_div_ps, _mm_loadu_ps, _mm_set1_ps, _mm_storeu_ps};
+            let base = to * MAX_COLUMNS;
+            // SAFETY: SSE2 is enabled; `COLS` is 4 or 8 and `to < COLS <= MAX_COLUMNS`.
+            unsafe {
+                let div = _mm_set1_ps(elapsed);
+                let src = layout.movement_costs.as_ptr().add(base);
+                let dst = movement[to].as_mut_ptr();
+                _mm_storeu_ps(dst, _mm_div_ps(_mm_loadu_ps(src), div));
+                if COLS == MAX_COLUMNS {
+                    _mm_storeu_ps(dst.add(4), _mm_div_ps(_mm_loadu_ps(src.add(4)), div));
+                }
+            }
+        }
+        #[cfg(not(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        )))]
         for (from, cost) in movement[to].iter_mut().enumerate() {
             *cost = layout_movement_cost(layout, to, from) / elapsed;
         }
@@ -501,7 +532,8 @@ pub(super) fn solve_row<const COLS: usize, const PLAIN: bool>(
         }
     }
     let steps = &*steps;
-    let mut edges = [(0usize, 0u32); MAX_PLACEMENTS];
+    let step_count = steps.len();
+    let mut edges = [MaybeUninit::<(usize, u32)>::uninit(); MAX_PLACEMENTS];
 
     for j in 0..g.prev_links.len() {
         let init_id = prev_start + j;
@@ -536,12 +568,18 @@ pub(super) fn solve_row<const COLS: usize, const PLAIN: bool>(
                     index
                 }
             };
-            *edge = (index, key);
+            edge.write((index, key));
         }
 
+        // SAFETY: the loop above wrote the first `step_count` elements of `edges`.
+        let written_edges =
+            unsafe { std::slice::from_raw_parts(edges.as_ptr().cast::<(usize, u32)>(), step_count) };
         let jack_spots = initial.spots & spots(initial.repeatable, 0xff);
-        for (&(index, key), step) in edges.iter().zip(steps) {
-            if skips_worse && init_cost >= g.next_links[index].cost {
+        for (&(index, key), step) in written_edges.iter().zip(steps) {
+            // SAFETY: every `index` in `written_edges` was returned by `row_map_probe`
+            // or just pushed onto `g.next_links`, so `index < g.next_links.len()`.
+            let best = unsafe { g.next_links.get_unchecked(index) }.cost;
+            if skips_worse && init_cost >= best {
                 continue;
             }
             let jacked = jack_spots & step.jack_spots != 0;
@@ -556,6 +594,8 @@ pub(super) fn solve_row<const COLS: usize, const PLAIN: bool>(
             } else {
                 let occupied = if mine_mask == 0 {
                     0
+                } else if COLS == 8 {
+                    occupied_mask_from_key8(key)
                 } else {
                     state_from_key::<COLS>(key).occupied_mask
                 };
@@ -577,9 +617,7 @@ pub(super) fn solve_row<const COLS: usize, const PLAIN: bool>(
                 let columns = key as usize & 0x0fff;
                 (facing_cost4[columns], spin_class4[columns] >> 2)
             } else {
-                let result = state_from_key::<COLS>(key);
-                let spin = spin_class(layout, &result, true);
-                (calc_facing_cost(layout, &result), spin)
+                facing_and_spin8(layout, key)
             };
             cost += facing;
             cost += initial.spin[usize::from(spin) % 4];
@@ -608,8 +646,9 @@ pub(super) fn solve_row<const COLS: usize, const PLAIN: bool>(
             cost += reach;
 
             let total = init_cost + cost;
-            if total < g.next_links[index].cost {
-                g.next_links[index].cost = total;
+            if total < best {
+                // SAFETY: `index < g.next_links.len()` as above.
+                unsafe { g.next_links.get_unchecked_mut(index) }.cost = total;
                 parity_set_pred::<COLS>(g, next_start + index, init_id as u32);
             }
         }

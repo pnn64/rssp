@@ -76,8 +76,51 @@ fn block_masks<const TAPS: bool>(rows: &[[u8; 4]; 4]) -> (u16, bool) {
     (masks, !TAPS || cells & !0x0101_0101 == 0)
 }
 
+#[cfg(target_feature = "sse2")]
+#[inline(always)]
+fn full_tap_masks(rows: &[[u8; 4]; MASK_ROWS]) -> (u64, bool) {
+    use simd::{
+        _mm_andnot_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8, _mm_setzero_si128, _mm_slli_epi16, _mm_xor_si128,
+    };
+    // SAFETY: SSE2 is enabled and `rows` is `MASK_ROWS * 4 = 64` contiguous bytes.
+    unsafe {
+        let ptr = rows.as_ptr().cast::<u8>();
+        let v0 = _mm_loadu_si128(ptr.cast());
+        let v1 = _mm_loadu_si128(ptr.add(16).cast());
+        let v2 = _mm_loadu_si128(ptr.add(32).cast());
+        let v3 = _mm_loadu_si128(ptr.add(48).cast());
+        let b0 = _mm_set1_epi8(b'0' as i8);
+        let one = _mm_set1_epi8(1);
+        let zero = _mm_setzero_si128();
+        let x0 = _mm_xor_si128(v0, b0);
+        let x1 = _mm_xor_si128(v1, b0);
+        let x2 = _mm_xor_si128(v2, b0);
+        let x3 = _mm_xor_si128(v3, b0);
+        let any = _mm_or_si128(_mm_or_si128(x0, x1), _mm_or_si128(x2, x3));
+        let non_tap = _mm_andnot_si128(one, any);
+        if _mm_movemask_epi8(_mm_cmpeq_epi8(non_tap, zero)) != 0xffff {
+            return (0, false);
+        }
+        // Every byte in `x0..=x3` is 0 or 1, so shifting each 16-bit lane left by 7
+        // places every byte's bit 0 into its bit 7 without polluting any other bit 7.
+        let m0 = _mm_movemask_epi8(_mm_slli_epi16::<7>(x0)) as u16;
+        let m1 = _mm_movemask_epi8(_mm_slli_epi16::<7>(x1)) as u16;
+        let m2 = _mm_movemask_epi8(_mm_slli_epi16::<7>(x2)) as u16;
+        let m3 = _mm_movemask_epi8(_mm_slli_epi16::<7>(x3)) as u16;
+        (
+            u64::from(m0) | (u64::from(m1) << 16) | (u64::from(m2) << 32) | (u64::from(m3) << 48),
+            true,
+        )
+    }
+}
+
 #[inline(always)]
 fn row_masks<const TAPS: bool>(rows: &[[u8; 4]]) -> (u64, bool) {
+    #[cfg(target_feature = "sse2")]
+    if TAPS && let Some(full) = rows.first_chunk::<MASK_ROWS>() {
+        return full_tap_masks(full);
+    }
     let (blocks, rest) = rows.as_chunks::<4>();
     let (mut masks, mut is_known) = (0, true);
     let mut shift = 0;

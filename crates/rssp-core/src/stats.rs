@@ -197,6 +197,36 @@ impl ChartNotesScratch {
         self.row_index += 1;
     }
 
+    #[inline(always)]
+    fn push_tap_block(&mut self, mut masks: u64, row_count: usize) {
+        debug_assert!(self.hold_heads[..4].iter().all(Option::is_none));
+        let base_row = self.row_index as u32;
+        self.row_index += row_count;
+        if masks == 0 {
+            return;
+        }
+        let count = masks.count_ones() as usize;
+        self.notes.reserve(count);
+        let start = self.notes.len();
+        // SAFETY: `self.notes` just reserved room for `count = masks.count_ones()` elements.
+        unsafe {
+            let mut dst = self.notes.as_mut_ptr().add(start);
+            while masks != 0 {
+                let bit = masks.trailing_zeros();
+                masks &= masks - 1;
+                dst.write(RawChartNote {
+                    row_index: base_row + (bit >> 2),
+                    tail_row_index: NO_TAIL_ROW,
+                    column: (bit & 3) as u8,
+                    note_type: ChartNoteType::Tap,
+                    player: 0,
+                });
+                dst = dst.add(1);
+            }
+            self.notes.set_len(start + count);
+        }
+    }
+
     fn finish(&mut self) {
         for column in 0..self.lanes {
             self.invalidate_hold(column);
@@ -209,20 +239,26 @@ impl ChartNotesScratch {
 
     /// Drains resolved events while retaining their allocation.
     pub fn drain(&mut self) -> impl ExactSizeIterator<Item = ParsedChartNote> + '_ {
-        let mut keysounds = self.keysounds.positions.iter().peekable();
+        let keysounds = self.keysounds.positions.as_slice();
+        let mut ks_idx = 0usize;
         self.notes.drain(..).map(move |raw| {
             let mut note = ParsedChartNote::from(raw);
-            let at = (note.row_index, note.column);
-            // An annotation can be on an empty cell or a discarded hold head.
-            while keysounds
-                .peek()
-                .is_some_and(|key| (key.row, key.column) < at)
-            {
-                keysounds.next();
+            if ks_idx < keysounds.len() {
+                let at = (note.row_index, note.column);
+                // An annotation can be on an empty cell or a discarded hold head.
+                while ks_idx < keysounds.len() {
+                    let key = keysounds[ks_idx];
+                    if (key.row, key.column) < at {
+                        ks_idx += 1;
+                    } else {
+                        if (key.row, key.column) == at {
+                            note.keysound_index = Some(key.index);
+                            ks_idx += 1;
+                        }
+                        break;
+                    }
+                }
             }
-            note.keysound_index = keysounds
-                .next_if(|key| (key.row, key.column) == at)
-                .map(|key| key.index);
             note
         })
     }
@@ -313,18 +349,6 @@ const fn bump_dir(stats: &mut ArrowStats, col: usize) {
     }
 }
 
-// Plain tap rows are already in output form. They cannot contain comments,
-// measure boundaries or keysound indices. Leave all other rows to next_line.
-fn next_taps<const L: usize>(data: &[u8], offset: &mut usize) -> Option<u8> {
-    let &[a, b, c, d, end] = data.get(*offset..)?.first_chunk::<5>()?;
-    if L != 4 || end != b'\n' {
-        return None;
-    }
-    let mask = tap_mask4([a, b, c, d])?;
-    *offset += 5;
-    Some(mask)
-}
-
 // Whether all cells lie between `0` and `7`, as those of most rows do. Only looks at
 // rows that fit an integer.
 #[inline(always)]
@@ -333,6 +357,21 @@ fn are_digits<const L: usize>(row: &[u8; L]) -> bool {
         (4, Some(row), _) => u32::from_le_bytes(*row) & 0xf8f8_f8f8 == 0x3030_3030,
         (8, _, Some(row)) => {
             u64::from_le_bytes(*row) & 0xf8f8_f8f8_f8f8_f8f8 == 0x3030_3030_3030_3030
+        }
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn next_comma(data: &[u8], offset: &mut usize) -> bool {
+    match data.get(*offset..) {
+        Some([b',', b'\n', ..]) => {
+            *offset += 2;
+            true
+        }
+        Some([b',', b'\r', b'\n', ..]) => {
+            *offset += 3;
+            true
         }
         _ => false,
     }
@@ -606,14 +645,19 @@ impl<const L: usize> RowCounter<L> {
     /// Counts up to `MASK_ROWS` rows at once if they are plain taps outside holds.
     /// Returns how many have notes and the last of those.
     #[inline(always)]
-    fn count_taps(&mut self, rows: &[[u8; L]]) -> Option<(usize, Option<usize>)> {
+    fn count_taps<const NOTES: bool>(
+        &mut self,
+        rows: &[[u8; L]],
+        chart_notes: &mut ChartNotesScratch,
+    ) -> Option<(usize, Option<usize>)> {
         if L != 4 || self.in_hold {
             return None;
         }
         let (rows, []) = rows.as_flattened().as_chunks::<4>() else {
             return None;
         };
-        let totals = row_totals(tap_masks(rows)?);
+        let masks = tap_masks(rows)?;
+        let totals = row_totals(masks);
         let [left, down, up, right] = totals.by_lane;
         let stats = &mut self.stats;
         stats.total_arrows += left + down + up + right;
@@ -624,6 +668,9 @@ impl<const L: usize> RowCounter<L> {
         stats.total_steps += totals.steps;
         stats.jumps += totals.jumps;
         stats.hands += totals.hands;
+        if NOTES {
+            chart_notes.push_tap_block(masks, rows.len());
+        }
         Some((totals.steps as usize, totals.last_step))
     }
 
@@ -933,8 +980,14 @@ fn reduce_rows<const L: usize>(m: &mut [[u8; L]]) -> usize {
 
     let step = 1usize << shift;
     let len = m.len() >> shift;
-    for i in 1..len {
-        m[i] = m[i * step];
+    debug_assert!(len == 0 || (len - 1) * step < m.len());
+    // SAFETY: `len = m.len() >> shift` and `step = 1 << shift`, so for `1 <= i < len`,
+    // `i < i * step < len * step <= m.len()`.
+    unsafe {
+        let ptr = m.as_mut_ptr();
+        for i in 1..len {
+            *ptr.add(i) = *ptr.add(i * step);
+        }
     }
     len
 }
@@ -1017,7 +1070,7 @@ fn finalize_measure<const L: usize, const NOTES: bool>(
     let (mut density, mut last_object) = (0, None);
     for (block, rows) in rows.chunks(MASK_ROWS).enumerate() {
         let start = block * MASK_ROWS;
-        if !NOTES && let Some((steps, last_step)) = counter.count_taps(rows) {
+        if let Some((steps, last_step)) = counter.count_taps::<NOTES>(rows, chart_notes) {
             density += steps;
             last_object = last_step.map(|row| start + row).or(last_object);
             continue;
@@ -1035,10 +1088,18 @@ fn finalize_measure<const L: usize, const NOTES: bool>(
     }
     out.densities.push(density);
 
-    let text = out.text.len();
-    out.text.resize(text + kept * (L + 1), b'\n');
-    for (text, row) in out.text[text..].chunks_exact_mut(L + 1).zip(rows) {
-        text[..L].copy_from_slice(row);
+    let bytes = kept * (L + 1);
+    out.text.reserve(bytes);
+    let base = out.text.len();
+    // SAFETY: `out.text` just reserved `bytes = rows.len() * (L + 1)` additional bytes.
+    unsafe {
+        let mut dst = out.text.as_mut_ptr().add(base);
+        for row in rows {
+            std::ptr::copy_nonoverlapping(row.as_ptr(), dst, L);
+            *dst.add(L) = b'\n';
+            dst = dst.add(L + 1);
+        }
+        out.text.set_len(base + bytes);
     }
     kept
 }
@@ -1078,6 +1139,12 @@ fn minimize_text<const L: usize, const NOTES: bool>(
     loop {
         if let Some(row) = next_cells(data, &mut line_off) {
             rows.push(*row);
+            continue;
+        }
+        if next_comma(data, &mut line_off) {
+            finish_measure(rows, start, &mut out, chart_notes);
+            out.text.extend_from_slice(b",\n");
+            start = rows.len();
             continue;
         }
         let Some(raw) = next_line(data, &mut line_off) else {
@@ -1206,21 +1273,32 @@ fn minimize_direct<const BEATS: bool>(
 // Appends a row and its newline in one write.
 #[inline(always)]
 fn push_row_text<const L: usize>(output: &mut Vec<u8>, row: &[u8; L]) {
-    const MAX_LANES: usize = 10;
-    let mut text = [b'\n'; MAX_LANES + 1];
-    text[..L].copy_from_slice(row);
-    output.extend_from_slice(&text[..=L]);
+    output.reserve(L + 1);
+    let len = output.len();
+    // SAFETY: `output` just reserved capacity for `L + 1` additional bytes.
+    unsafe {
+        let dst = output.as_mut_ptr().add(len);
+        std::ptr::copy_nonoverlapping(row.as_ptr(), dst, L);
+        *dst.add(L) = b'\n';
+        output.set_len(len + L + 1);
+    }
 }
 
 fn reduce_output_measure<const L: usize>(output: &mut Vec<u8>, start: usize, rows: usize) -> usize {
+    if rows < 2 {
+        return rows;
+    }
     let stride = L + 1;
+    assert!(start + rows * stride <= output.len());
     let mut shift = 0usize;
     let mut step = 2usize;
+    let base = output.as_ptr();
     for _ in 0..rows.trailing_zeros() {
         let mut row = step / 2;
         while row < rows {
-            let offset = start + row * stride;
-            if output[offset..offset + L] != [b'0'; L] {
+            // SAFETY: `start + rows * stride <= output.len()` was asserted above and `row < rows`.
+            let cell = unsafe { &*(base.add(start + row * stride).cast::<[u8; L]>()) };
+            if !is_all_zero(cell) {
                 return compact_output_rows::<L>(output, start, rows, shift);
             }
             row += step;
@@ -1243,10 +1321,14 @@ fn compact_output_rows<const L: usize>(
     let stride = L + 1;
     let step = 1usize << shift;
     let len = rows >> shift;
-    for row in 1..len {
-        let src = start + row * step * stride;
-        let dst = start + row * stride;
-        output.copy_within(src..src + stride, dst);
+    debug_assert!(start + rows * stride <= output.len());
+    // SAFETY: `start + rows * stride <= output.len()` and for `1 <= row < len`,
+    // `row * stride + stride <= row * step * stride` so source and destination do not overlap.
+    unsafe {
+        let base = output.as_mut_ptr().add(start);
+        for row in 1..len {
+            std::ptr::copy_nonoverlapping(base.add(row * step * stride), base.add(row * stride), stride);
+        }
     }
     output.truncate(start + len * stride);
     len
@@ -1273,16 +1355,40 @@ fn finish_text_measure<const L: usize, const BEATS: bool, const NOTES: bool>(
         append_row_beats(&mut out.beats, measure, rows);
     }
     let (mut density, mut last_object) = (0, None);
-    // The parser appends exactly L note bytes followed by one newline.
-    for (index, text) in out.text[start..].chunks_exact(L + 1).enumerate() {
-        let Some(row) = text.first_chunk::<L>() else {
-            continue;
-        };
+    let stride = L + 1;
+    debug_assert!(start + rows * stride <= out.text.len());
+    // SAFETY: `reduce_output_measure` keeps exactly `rows` rows of `L + 1` bytes starting at `start`.
+    let base = unsafe { out.text.as_ptr().add(start) };
+    let mut index = 0usize;
+    if L == 4 && !NOTES && !counter.in_hold {
+        while index < rows {
+            // SAFETY: `index < rows` and `L == 4`, so 4 bytes at `base + index * 5` are valid.
+            let w =
+                u32::from_le(unsafe { base.add(index * 5).cast::<u32>().read_unaligned() })
+                    ^ 0x3030_3030;
+            if w == 0 {
+                index += 1;
+                continue;
+            }
+            if w & !0x0101_0101 == 0 {
+                let mask = (w.wrapping_mul(0x0102_0408) >> 24) as u8;
+                counter.tap_rows[usize::from(mask)] += 1;
+                density += 1;
+                last_object = Some(index);
+                index += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    while index < rows {
+        let row = unsafe { &*(base.add(index * stride).cast::<[u8; L]>()) };
         let count = counter.count::<NOTES>(row, chart_notes);
         density += usize::from(count.density);
         if count.object {
             last_object = Some(index);
         }
+        index += 1;
     }
     if let Some(row) = last_object {
         out.last = (Some(measure), row, rows);
@@ -1309,6 +1415,18 @@ fn minimize_rows_direct<const L: usize, const BEATS: bool, const NOTES: bool>(
         if let Some(row) = next_cells::<L>(data, &mut line_off) {
             push_row_text(&mut out.text, row);
             rows += 1;
+            continue;
+        }
+        if next_comma(data, &mut line_off) {
+            finish_text_measure::<L, BEATS, NOTES>(
+                &mut out,
+                start,
+                rows,
+                &mut counter,
+                chart_notes,
+            );
+            out.text.extend_from_slice(b",\n");
+            (start, rows) = (out.text.len(), 0);
             continue;
         }
         let Some(raw) = next_line(data, &mut line_off) else {
@@ -1681,6 +1799,7 @@ where
     for_each_minimized_measure_in(data, &mut measure, &mut on_measure);
 }
 
+#[inline]
 pub(crate) fn for_each_minimized_measure_in<const L: usize, F>(
     data: &[u8],
     measure: &mut Vec<[u8; L]>,
@@ -1693,7 +1812,21 @@ pub(crate) fn for_each_minimized_measure_in<const L: usize, F>(
     let (mut measure_idx, mut done) = (0usize, false);
 
     let mut line_off = 0usize;
-    while let Some(raw) = next_line(data, &mut line_off) {
+    loop {
+        if let Some(row) = next_cells(data, &mut line_off) {
+            measure.push(*row);
+            continue;
+        }
+        if next_comma(data, &mut line_off) {
+            minimize_measure(measure);
+            on_measure(measure_idx, measure.as_slice(), true);
+            measure.clear();
+            measure_idx += 1;
+            continue;
+        }
+        let Some(raw) = next_line(data, &mut line_off) else {
+            break;
+        };
         let line = skip_ws(raw);
         if line.is_empty() || line[0] == b'/' {
             continue;
@@ -1796,15 +1929,98 @@ pub fn visit_measure_spacing<E>(
     }
 }
 
+// Checks whether any byte in a packed digit word (`0..=7` per byte after XOR `0x30`)
+// is `'1'` (1), `'2'` (2), or `'4'` (4): exact single-bit test on the 3 low bits.
+#[inline(always)]
+const fn digit_word_has_note4(digits: u32) -> bool {
+    let b0 = digits & 0x0101_0101;
+    let b1 = (digits >> 1) & 0x0101_0101;
+    let b2 = (digits >> 2) & 0x0101_0101;
+    ((b0 ^ b1 ^ b2) & !(b0 & b1 & b2)) != 0
+}
+
+#[inline(always)]
+const fn digit_word_has_note8(digits: u64) -> bool {
+    let b0 = digits & 0x0101_0101_0101_0101;
+    let b1 = (digits >> 1) & 0x0101_0101_0101_0101;
+    let b2 = (digits >> 2) & 0x0101_0101_0101_0101;
+    ((b0 ^ b1 ^ b2) & !(b0 & b1 & b2)) != 0
+}
+
 fn visit_spacing_impl<const L: usize, E, F>(data: &[u8], mut visit: F) -> Result<(), E>
 where
     F: FnMut(bool) -> Result<(), E>,
 {
     let (mut spaced, mut done) = (true, false);
     let mut line_off = 0usize;
+    let len = data.len();
     loop {
-        if let Some(taps) = next_taps::<L>(data, &mut line_off) {
-            spaced &= taps != 0;
+        // Fast path for minimized charts: plain LF-terminated digit rows (`0..=7`)
+        // and `,\n` measure separators avoid `next_line` + `find_any` scans.
+        if L == 4 && line_off + 5 <= len {
+            let b0 = data[line_off];
+            if b0 == b',' && data[line_off + 1] == b'\n' {
+                visit(spaced)?;
+                spaced = true;
+                line_off += 2;
+                continue;
+            }
+            if data[line_off + 4] == b'\n' {
+                let w = u32::from_le_bytes([
+                    b0,
+                    data[line_off + 1],
+                    data[line_off + 2],
+                    data[line_off + 3],
+                ]);
+                let d = w ^ 0x3030_3030;
+                if d & 0xf8f8_f8f8 == 0 {
+                    if spaced {
+                        if d == 0 {
+                            spaced = false;
+                        } else if d & !0x0101_0101 != 0 {
+                            spaced = digit_word_has_note4(d);
+                        }
+                    }
+                    line_off += 5;
+                    continue;
+                }
+            }
+        } else if L == 8 && line_off + 9 <= len {
+            let b0 = data[line_off];
+            if b0 == b',' && data[line_off + 1] == b'\n' {
+                visit(spaced)?;
+                spaced = true;
+                line_off += 2;
+                continue;
+            }
+            if data[line_off + 8] == b'\n' {
+                let w = u64::from_le_bytes([
+                    b0,
+                    data[line_off + 1],
+                    data[line_off + 2],
+                    data[line_off + 3],
+                    data[line_off + 4],
+                    data[line_off + 5],
+                    data[line_off + 6],
+                    data[line_off + 7],
+                ]);
+                let d = w ^ 0x3030_3030_3030_3030;
+                if d & 0xf8f8_f8f8_f8f8_f8f8 == 0 {
+                    if spaced {
+                        if d == 0 {
+                            spaced = false;
+                        } else if d & !0x0101_0101_0101_0101 != 0 {
+                            spaced = digit_word_has_note8(d);
+                        }
+                    }
+                    line_off += 9;
+                    continue;
+                }
+            }
+        } else if line_off + 2 <= len && data[line_off] == b',' && data[line_off + 1] == b'\n' {
+            visit(spaced)?;
+            spaced = true;
+            line_off += 2;
             continue;
         }
         let Some(raw) = next_line(data, &mut line_off) else {

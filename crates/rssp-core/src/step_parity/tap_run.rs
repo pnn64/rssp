@@ -408,6 +408,7 @@ fn solve_run<V: Lanes>(
     if before.has_live_hold {
         return start;
     }
+    assert!(shape < TAP_SHAPES);
     let code = table.codes[shape];
     let mut costs = [0; TAP_LAYER];
     for (rank, link) in g.prev_links.iter().enumerate() {
@@ -436,7 +437,9 @@ fn solve_run<V: Lanes>(
             let ties;
             (costs, ties) = solve_tap(costs, (last, col), &table.moves[last][col], elapsed);
             node.write(ties | (shape as u32) << SHAPE_SHIFT);
-            shape = usize::from(table.next[shape][col]);
+            // SAFETY: `shape < TAP_SHAPES` at entry and `build_table` only stores
+            // indices strictly below `TAP_SHAPES` in `table.next`.
+            shape = usize::from(unsafe { table.next.get_unchecked(shape)[col] });
             (last, last_second) = (col, row.second);
             solved += 1;
         }
@@ -454,6 +457,7 @@ fn solve_run<V: Lanes>(
     // backtracking how to leave the run.
     nodes[entry] |= RUN_ENTRY;
     let costs = costs.store();
+    assert!(shape < TAP_SHAPES);
     let code = table.codes[shape];
     for (rank, link) in g.prev_links.iter_mut().enumerate() {
         let slot = code_slot(code, rank);
@@ -503,39 +507,67 @@ pub(super) fn backtrack_run(
     cur: usize,
     end: usize,
 ) -> (usize, usize) {
-    const HALF: u32 = (1 << SINGLE_COLS) - 1;
     let exit = (g.single_nodes[cur] >> SINGLE_PRED_SHIFT) as usize % (TAP_LAYER * TAP_LAYER);
     let mut slot = exit % TAP_LAYER;
-    let mut index = cur - exit / TAP_LAYER;
-    let mut row = end;
-    let tapped = |row: usize| g.rows[row].note_mask.trailing_zeros() as usize % SINGLE_COLS;
-    let mut col = tapped(row - 1);
-    loop {
+    let orig_index = cur - exit / TAP_LAYER;
+    let mut col = g.rows[end - 1].note_mask.trailing_zeros() as usize % SINGLE_COLS;
+    let nodes = g.single_nodes.as_mut_slice();
+    assert!(keys_at + end > orig_index && keys_at + end <= nodes.len());
+    let write_off = keys_at + end - orig_index;
+    let min_index = orig_index.saturating_sub(end);
+    let mut index = orig_index;
+    let ptr = nodes.as_mut_ptr();
+    while index > min_index {
         index -= 1;
-        row -= 1;
-        g.single_nodes[keys_at + row] = SLOT_KEYS[col][slot];
-        let last = tapped(row - 1);
-        let word = g.single_nodes[index];
-        let tags = &table.tags[(word >> SHAPE_SHIFT) as usize % 256];
-        let (own, other) = (slot & SINGLE_COLS, slot % SINGLE_COLS);
-        let crossed = (word >> own & HALF) << (SINGLE_COLS - own);
-        let same = word >> SAME_SHIFT & HALF << own;
-        // A slot that no edges merge into has none tied.
-        let mut tied = (crossed * u32::from(other == last)) | (same * u32::from(other == col));
-        if tied & tied.wrapping_sub(1) != 0 {
-            let first = (0..TAP_LAYER).filter(|&slot| tied >> slot & 1 != 0);
-            let first = first.min_by_key(|&slot| tags[slot]);
-            tied = 1 << first.unwrap_or(slot);
-        }
+        // SAFETY: `index < orig_index < keys_at + end <= nodes.len()` and
+        // `index + write_off < keys_at + end <= nodes.len()` with `write_off > 0`.
+        let word = unsafe {
+            *ptr.add(index + write_off) = SLOT_KEYS[col][slot];
+            *ptr.add(index)
+        };
+        let shape = (word >> SHAPE_SHIFT) as usize & 0xff;
+        debug_assert!(shape < TAP_SHAPES);
+        // SAFETY: `solve_run` only writes shapes strictly below `TAP_SHAPES`.
+        let last = (unsafe { *table.codes.get_unchecked(shape) } >> (3 * TAP_LAYER)) as usize
+            % SINGLE_COLS;
+        // Build all 8 slots' tied-edge masks off the `slot` critical path.
+        let cross_bytes =
+            u64::from((word & 0xf) << 4) | (u64::from((word >> 4) & 0xf) << 32);
+        let same_bytes =
+            u64::from((word >> 8) & 0xf) | (u64::from((word >> 12) & 0xf) << 36);
+        let tied_map = (cross_bytes << (last << 3)) | (same_bytes << (col << 3));
+        let tied = ((tied_map >> (slot << 3)) & 0xff) as u32;
         if tied != 0 {
-            slot = tied.trailing_zeros() as usize % TAP_LAYER;
+            if tied & tied.wrapping_sub(1) == 0 {
+                slot = tied.trailing_zeros() as usize % TAP_LAYER;
+            } else {
+                // SAFETY: `shape < TAP_SHAPES` as above.
+                let tags = unsafe { table.tags.get_unchecked(shape) };
+                let mut mask = tied;
+                let mut best_slot = mask.trailing_zeros() as usize % TAP_LAYER;
+                let mut best_tag = tags[best_slot];
+                mask &= mask - 1;
+                while mask != 0 {
+                    let cand = mask.trailing_zeros() as usize % TAP_LAYER;
+                    let tag = tags[cand];
+                    if tag < best_tag {
+                        best_tag = tag;
+                        best_slot = cand;
+                    }
+                    mask &= mask - 1;
+                }
+                slot = best_slot;
+            }
         }
         col = last;
         if word & RUN_ENTRY != 0 {
-            let rank = usize::from(tags[slot]) / TAP_LAYER;
+            let row = end - (orig_index - index);
+            // SAFETY: `shape < TAP_SHAPES` as above.
+            let rank = usize::from(unsafe { table.tags.get_unchecked(shape) }[slot]) / TAP_LAYER;
             return (row, index - TAP_LAYER + rank);
         }
     }
+    unreachable!("tap run missing entry marker")
 }
 
 #[cfg(test)]

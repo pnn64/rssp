@@ -2,6 +2,7 @@ use rssp_core::scan::find_any;
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1886,38 +1887,95 @@ fn write_json_string<W: Write>(writer: &mut W, s: &str) -> io::Result<()> {
     writer.write_all(b"\"")
 }
 
-struct StackText<const N: usize> {
-    bytes: [u8; N],
+struct StackText<'a, const N: usize> {
+    bytes: &'a mut [MaybeUninit<u8>; N],
     len: usize,
 }
 
-impl<const N: usize> StackText<N> {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; N],
-            len: 0,
-        }
+impl<'a, const N: usize> StackText<'a, N> {
+    const fn new(bytes: &'a mut [MaybeUninit<u8>; N]) -> Self {
+        Self { bytes, len: 0 }
     }
 
     fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        // SAFETY: `bytes[..self.len]` was initialized before `self.len` was incremented.
+        unsafe { std::slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>(), self.len) }
     }
 }
 
-impl<const N: usize> std::fmt::Write for StackText<N> {
+impl<const N: usize> std::fmt::Write for StackText<'_, N> {
     fn write_str(&mut self, value: &str) -> std::fmt::Result {
         if value.len() > N - self.len {
             return Err(std::fmt::Error);
         }
-        let end = self.len + value.len();
-        self.bytes[self.len..end].copy_from_slice(value.as_bytes());
-        self.len = end;
+        // SAFETY: `value.len() <= N - self.len` and `MaybeUninit<u8>` has `u8` layout.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                value.as_ptr(),
+                self.bytes.as_mut_ptr().cast::<u8>().add(self.len),
+                value.len(),
+            );
+        }
+        self.len += value.len();
         Ok(())
     }
 }
 
+struct StackWriter<'a, W, const N: usize> {
+    writer: &'a mut W,
+    buf: &'a mut [MaybeUninit<u8>; N],
+    len: usize,
+}
+
+impl<'a, W: Write, const N: usize> StackWriter<'a, W, N> {
+    const fn new(writer: &'a mut W, buf: &'a mut [MaybeUninit<u8>; N]) -> Self {
+        Self { writer, buf, len: 0 }
+    }
+
+    #[inline(always)]
+    fn push_bytes(&mut self, src: &[u8]) -> io::Result<()> {
+        if src.len() > N - self.len {
+            self.flush()?;
+            if src.len() > N {
+                return self.writer.write_all(src);
+            }
+        }
+        // SAFETY: `src.len() <= N - self.len`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                self.buf.as_mut_ptr().cast::<u8>().add(self.len),
+                src.len(),
+            );
+        }
+        self.len += src.len();
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_byte(&mut self, byte: u8) -> io::Result<()> {
+        if self.len == N {
+            self.flush()?;
+        }
+        self.buf[self.len].write(byte);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `buf[..self.len]` was initialized before `self.len` grew.
+        let bytes = unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.len) };
+        self.len = 0;
+        self.writer.write_all(bytes)
+    }
+}
+
 fn write_json_native_bpms<W: Write>(writer: &mut W, bpms: &[(f32, f32)]) -> io::Result<()> {
-    let mut buffer = StackText::<16_384>::new();
+    let mut storage = [MaybeUninit::<u8>::uninit(); 16_384];
+    let mut buffer = StackText::new(&mut storage);
     // Quantized beats and round-tripped BPMs are finite and need at least 8
     // characters each. With '=' and commas, the minimum is 18 * len - 1.
     if bpms.len() > 16_384 / 18 || write!(&mut buffer, "{}", native_bpms_display(bpms)).is_err() {
@@ -2284,12 +2342,86 @@ fn write_json_tech_counts<W: Write>(
     )
 }
 
+// Formats finite `f64` values that are exact integers or exact rationals `n / 1_000_000`
+// with `|value| < 1_000_000` identically to Rust's shortest-decimal `Display`, bypassing
+// `core::fmt::float`. Preserves `-0.0` by returning `None`.
+#[inline]
+fn format_fixed6_shortest(value: f64, buf: &mut [u8; 24]) -> Option<&[u8]> {
+    if value.to_bits() == 0 {
+        buf[0] = b'0';
+        return Some(&buf[..1]);
+    }
+    if !value.is_finite() || value == 0.0 {
+        return None;
+    }
+    let neg = value < 0.0;
+    let abs = if neg { -value } else { value };
+    if abs >= 1_000_000.0 {
+        return None;
+    }
+    let int_val = abs as u32;
+    if f64::from(int_val) == abs {
+        let mut pos = buf.len();
+        let mut v = int_val;
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        if neg {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        return Some(&buf[pos..]);
+    }
+    // Every two distinct <=12-digit decimals differ by >= 1e-12 relative (> 4500 * f64 ULP),
+    // and both `scaled < 10^12 < 2^53` and `1_000_000 < 2^53` are exact in `f64`, so
+    // `(scaled as f64) / 1_000_000.0 == abs` guarantees `scaled / 1_000_000` (trimmed of
+    // trailing fractional zeros) is the exact shortest round-trip decimal.
+    let scaled = (abs * 1_000_000.0 + 0.5) as u64;
+    if scaled == 0 || (scaled as f64) / 1_000_000.0 != abs {
+        return None;
+    }
+    let whole = (scaled / 1_000_000) as u32;
+    let mut frac = (scaled % 1_000_000) as u32;
+    let mut pos = buf.len();
+    if frac != 0 {
+        let mut digits = 6u32;
+        while frac.is_multiple_of(10) {
+            frac /= 10;
+            digits -= 1;
+        }
+        for _ in 0..digits {
+            pos -= 1;
+            buf[pos] = b'0' + (frac % 10) as u8;
+            frac /= 10;
+        }
+        pos -= 1;
+        buf[pos] = b'.';
+    }
+    let mut v = whole;
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    Some(&buf[pos..])
+}
+
 fn write_json_raw_f64<W: Write>(writer: &mut W, value: f64) -> io::Result<()> {
-    // Measure arrays often contain whole NPS values. Comparing the bits
-    // keeps negative zero on the standard Display path.
-    let integer = value as u32;
-    if value.to_bits() == f64::from(integer).to_bits() {
-        write_u32(writer, integer)
+    let mut buf = [0u8; 24];
+    if let Some(text) = format_fixed6_shortest(value, &mut buf) {
+        writer.write_all(text)
     } else if value.is_finite() {
         write!(writer, "{value}")
     } else {
@@ -2609,47 +2741,100 @@ fn write_json_timing<W: Write>(
 
 fn write_json_spacing<W: Write>(writer: &mut W, chart: &ChartSummary) -> io::Result<()> {
     let lanes = crate::step_type_lanes(&chart.step_type_str);
-    writer.write_all(b"[")?;
+    let mut storage = [MaybeUninit::<u8>::uninit(); 1024];
+    let mut out = StackWriter::new(writer, &mut storage);
+    out.push_byte(b'[')?;
     let mut first = true;
     visit_measure_spacing(&chart.minimized_note_data, lanes, |value| {
-        if !first {
-            writer.write_all(b", ")?;
-        }
+        let bytes: &[u8] = match (first, value) {
+            (true, true) => b"true",
+            (true, false) => b"false",
+            (false, true) => b", true",
+            (false, false) => b", false",
+        };
         first = false;
-        writer.write_all(if value { b"true" } else { b"false" })
+        out.push_bytes(bytes)
     })?;
-    writer.write_all(b"]")
+    out.push_byte(b']')?;
+    out.flush()
 }
 
 fn write_nps_values<W: Write>(writer: &mut W, values: &[f64]) -> io::Result<()> {
     // Constant-density streams can have thousands of identical decimal
     // values. Format once per run, preserving the sign of zero.
-    writer.write_all(b"[")?;
+    let mut out_storage = [MaybeUninit::<u8>::uninit(); 1024];
+    let mut out = StackWriter::new(writer, &mut out_storage);
+    out.push_byte(b'[')?;
     let mut first = true;
+    let mut num_buf = [0u8; 24];
     for run in values.chunk_by(|a, b| a.to_bits() == b.to_bits()) {
-        if !first {
-            writer.write_all(b", ")?;
-        }
-        first = false;
         let value = run[0];
-        if run.len() == 1 {
-            write_json_raw_f64(writer, value)?;
+        if let Some(formatted) = format_fixed6_shortest(value, &mut num_buf) {
+            if !first {
+                out.push_bytes(b", ")?;
+            }
+            first = false;
+            out.push_bytes(formatted)?;
+            if run.len() > 1 {
+                let mut rep = [0u8; 26];
+                rep[0] = b',';
+                rep[1] = b' ';
+                let rep_len = 2 + formatted.len();
+                rep[2..rep_len].copy_from_slice(formatted);
+                let repeated = &rep[..rep_len];
+                for _ in &run[1..] {
+                    out.push_bytes(repeated)?;
+                }
+            }
             continue;
         }
+        if !first {
+            out.push_bytes(b", ")?;
+        }
+        first = false;
         // Even the smallest negative subnormal fits in 327 characters.
-        let mut text = StackText::<330>::new();
+        let mut storage = [MaybeUninit::<u8>::uninit(); 330];
+        let mut text = StackText::new(&mut storage);
         let repeated = if value.is_finite() {
             write!(&mut text, ", {value}").expect("space for finite f64");
             text.as_bytes()
         } else {
             b", null"
         };
-        writer.write_all(&repeated[2..])?;
+        out.push_bytes(&repeated[2..])?;
         for _ in &run[1..] {
-            writer.write_all(repeated)?;
+            out.push_bytes(repeated)?;
         }
     }
-    writer.write_all(b"]")
+    out.push_byte(b']')?;
+    out.flush()
+}
+
+fn write_json_u32_array<W: Write>(writer: &mut W, values: &[usize]) -> io::Result<()> {
+    let mut out_storage = [MaybeUninit::<u8>::uninit(); 1024];
+    let mut out = StackWriter::new(writer, &mut out_storage);
+    out.push_byte(b'[')?;
+    let mut buf = [0u8; 12];
+    for (idx, &raw) in values.iter().enumerate() {
+        let mut value = raw as u32;
+        let mut start = buf.len();
+        loop {
+            start -= 1;
+            buf[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        if idx != 0 {
+            start -= 2;
+            buf[start] = b',';
+            buf[start + 1] = b' ';
+        }
+        out.push_bytes(&buf[start..])?;
+    }
+    out.push_byte(b']')?;
+    out.flush()
 }
 
 fn write_json_nps<W: Write>(writer: &mut W, chart: &ChartSummary, indent: usize) -> io::Result<()> {
@@ -2657,11 +2842,7 @@ fn write_json_nps<W: Write>(writer: &mut W, chart: &ChartSummary, indent: usize)
     object.field_f64("max_nps", chart.max_nps)?;
     object.field_f64("median_nps", chart.median_nps)?;
     object.field_with("notes_per_measure", |writer, _| {
-        write_json_scalar_iter(
-            writer,
-            chart.measure_densities.iter().copied(),
-            |writer, value| write_u32(writer, value as u32),
-        )
+        write_json_u32_array(writer, &chart.measure_densities)
     })?;
     object.field_with("nps_per_measure", |writer, _| {
         write_nps_values(writer, &chart.measure_nps_vec)
@@ -3968,6 +4149,67 @@ mod tests {
                     assert_eq!(writer.failures, 1);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn format_fixed6_shortest_matches_display() {
+        let mut buf = [0u8; 24];
+        let mut check = |v: f64| {
+            let mut out = Vec::new();
+            super::write_json_raw_f64(&mut out, v).expect("write");
+            let expected = if v.is_finite() {
+                format!("{v}")
+            } else {
+                "null".to_string()
+            };
+            assert_eq!(
+                std::str::from_utf8(&out).unwrap(),
+                expected,
+                "mismatch for {v:?} ({:#018x})",
+                v.to_bits()
+            );
+            if let Some(fast) = super::format_fixed6_shortest(v, &mut buf) {
+                assert_eq!(std::str::from_utf8(fast).unwrap(), expected);
+            }
+        };
+
+        for v in [
+            0.0,
+            -0.0,
+            1e-7,
+            5e-7,
+            1e-6,
+            -1e-6,
+            0.00001,
+            0.0001,
+            0.125,
+            1.0 / 3.0,
+            1.33333,
+            10.6667,
+            120.0,
+            -0.009,
+            999_999.0,
+            999_999.999_999,
+            1_000_000.0,
+            -999_999.999_999,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+        ] {
+            check(v);
+        }
+        // Exhaustive check across `round_sig_figs_6` and `timing_fixed_6` outputs.
+        for bpm in [60.0, 120.0, 137.5, 175.125, 180.0, 213.333, 240.0, 317.77] {
+            for notes in 0..=64 {
+                let nps = f64::from(notes) * bpm / 240.0;
+                check(crate::math::round_sig_figs_6(nps));
+            }
+        }
+        for i in -5000..=5000 {
+            check(timing_fixed_6(f64::from(i) / 192.0));
+            check(f64::from(i) / 1_000_000.0);
         }
     }
 }
