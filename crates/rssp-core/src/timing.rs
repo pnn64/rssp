@@ -1,5 +1,5 @@
 use crate::bpm::{clean_timing_map_cow, parse_beat_or_row, parse_bpm_map};
-use crate::math::{lrint_f32, lrint_f64, push_dec6_itg, push_row_beats, roundtrip_bpm_itg};
+use crate::math::{lrint_f32, lrint_f64_i32, push_dec6_itg, push_row_beats, roundtrip_bpm_itg};
 use crate::parse::parse_offset_seconds;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -78,7 +78,7 @@ fn note_row_to_beat_f32(row: i32) -> f32 {
 #[inline(always)]
 #[must_use]
 pub fn beat_to_note_row(beat: f64) -> i32 {
-    lrint_f64(beat * f64::from(ROWS_PER_BEAT)) as i32
+    lrint_f64_i32(beat * f64::from(ROWS_PER_BEAT))
 }
 
 #[inline(always)]
@@ -855,6 +855,34 @@ pub fn format_bpm_segments_f32_like_itg(bpms: &[(f32, f32)]) -> String {
     )
 }
 
+/// Streams native BPM segments directly to an `io::Write` sink using fast exact fixed-6 formatting.
+///
+/// # Errors
+///
+/// Returns the first I/O error produced by `writer`.
+pub fn write_native_bpms<W: std::io::Write>(writer: &mut W, bpms: &[(f32, f32)]) -> std::io::Result<()> {
+    let mut buf = [0u8; 20];
+    for (index, &(beat, bpm)) in bpms.iter().enumerate() {
+        if index != 0 {
+            writer.write_all(b",")?;
+        }
+        let beat = note_row_to_beat_f32(beat_to_note_row_f32(beat));
+        if let Some(bytes) = crate::math::fmt_f32_fixed6(beat, &mut buf) {
+            writer.write_all(bytes)?;
+        } else {
+            write!(writer, "{beat:.6}")?;
+        }
+        writer.write_all(b"=")?;
+        let bpm = roundtrip_bpm_itg(f64::from(bpm)) as f32;
+        if let Some(bytes) = crate::math::fmt_f32_fixed6(bpm, &mut buf) {
+            writer.write_all(bytes)?;
+        } else {
+            write!(writer, "{bpm:.6}")?;
+        }
+    }
+    Ok(())
+}
+
 /// Returns an allocation-free formatter for native BPM segments.
 #[must_use]
 pub fn native_bpms_display(bpms: &[(f32, f32)]) -> impl fmt::Display + '_ {
@@ -862,16 +890,26 @@ pub fn native_bpms_display(bpms: &[(f32, f32)]) -> impl fmt::Display + '_ {
 
     impl fmt::Display for DisplayBpms<'_> {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut buf = [0u8; 20];
             for (index, &(beat, bpm)) in self.0.iter().enumerate() {
                 if index != 0 {
                     formatter.write_str(",")?;
                 }
                 let beat = note_row_to_beat_f32(beat_to_note_row_f32(beat));
-                write!(
-                    formatter,
-                    "{beat:.6}={:.6}",
-                    roundtrip_bpm_itg(f64::from(bpm)) as f32
-                )?;
+                if let Some(bytes) = crate::math::fmt_f32_fixed6(beat, &mut buf) {
+                    // SAFETY: `fmt_f32_fixed6` writes only ASCII.
+                    formatter.write_str(unsafe { std::str::from_utf8_unchecked(bytes) })?;
+                } else {
+                    write!(formatter, "{beat:.6}")?;
+                }
+                formatter.write_str("=")?;
+                let bpm = roundtrip_bpm_itg(f64::from(bpm)) as f32;
+                if let Some(bytes) = crate::math::fmt_f32_fixed6(bpm, &mut buf) {
+                    // SAFETY: `fmt_f32_fixed6` writes only ASCII.
+                    formatter.write_str(unsafe { std::str::from_utf8_unchecked(bytes) })?;
+                } else {
+                    write!(formatter, "{bpm:.6}")?;
+                }
             }
             Ok(())
         }
@@ -2095,23 +2133,33 @@ impl<'a> BeatTimeCursorF32<'a> {
     }
 
     /// Fills `seconds` with what `time_for_beat` gives for the beats of ascending
-    /// `rows`. Those that `skips` names may be left as they are.
-    pub(crate) fn times_for_rows(
+    /// `rows`. `row_beats` must match `note_row_to_beat_f32(rows[i])` when provided,
+    /// avoiding a redundant division by `ROWS_PER_BEAT` on constant-tempo charts.
+    pub(crate) fn times_for_rows_with_beats(
         &mut self,
         rows: &[i32],
+        row_beats: &[f32],
         seconds: &mut [f32],
         skips: impl Fn(usize) -> bool,
     ) {
         let offset = self.timing.global_offset_sec;
         if let Some((start, bps, _)) = self.fixed {
-            fill_times(rows, seconds, 0, start, bps, offset);
+            if offset == 0.0 {
+                for (second, &beat) in seconds.iter_mut().zip(row_beats) {
+                    *second = start + beat / bps;
+                }
+            } else {
+                for (second, &beat) in seconds.iter_mut().zip(row_beats) {
+                    *second = (f64::from(start + beat / bps) - offset) as f32;
+                }
+            }
             return;
         }
         let mut at = 0;
         while at < rows.len() {
             if !(self.last_target_row..self.event_limit).contains(&rows[at]) {
                 if !skips(at) {
-                    let beat = f64::from(note_row_to_beat_f32(rows[at]));
+                    let beat = f64::from(row_beats[at]);
                     seconds[at] = self.time_past_event(beat, rows[at]) as f32;
                 }
                 at += 1;
@@ -2128,7 +2176,19 @@ impl<'a> BeatTimeCursorF32<'a> {
                 seconds.fill((f64::from(self.state.last_time + 0.0) - offset) as f32);
             } else {
                 let (origin, start) = (self.state.last_row, self.state.last_time);
-                fill_times(rows, seconds, origin, start, self.bps, offset);
+                if origin == 0 {
+                    if offset == 0.0 {
+                        for (second, &beat) in seconds.iter_mut().zip(&row_beats[at..end]) {
+                            *second = start + beat / self.bps;
+                        }
+                    } else {
+                        for (second, &beat) in seconds.iter_mut().zip(&row_beats[at..end]) {
+                            *second = (f64::from(start + beat / self.bps) - offset) as f32;
+                        }
+                    }
+                } else {
+                    fill_times(rows, seconds, origin, start, self.bps, offset);
+                }
             }
             self.last_target_row = rows[rows.len() - 1];
             at = end;

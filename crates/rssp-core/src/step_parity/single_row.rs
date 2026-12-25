@@ -12,7 +12,8 @@
 // has a fixed size under 68 KiB, half of it unused entries between arrangements, and
 // holds every placement and arrangement, so lookups never miss, evict, or
 // allocate.
-use super::lanes::{self, LANES, Lanes, Words};
+use super::lanes;
+use super::lanes::{LANES, Lanes, Words};
 use super::row_step::{
     MAX_PLACED, PlacementTable, key_clears, on_one_side, repeatable_feet, spots, weigh,
 };
@@ -27,6 +28,7 @@ use super::{
     StepParityGenerator, layout_hold_switch_cost, layout_movement_cost, row_cost_ctx,
     tap_footswitch_cost, tap_jack_cost,
 };
+use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
 const MASKS: usize = 1 << SINGLE_COLS;
@@ -296,7 +298,11 @@ fn row_costs(row: &Row, ctx: &RowCostCtx, elapsed: f32, after_live_hold: bool) -
         } else {
             0.0
         },
-        footswitch: weigh(!has_mines, tap_footswitch_cost(elapsed)),
+        footswitch: if has_mines {
+            0.0
+        } else {
+            tap_footswitch_cost(elapsed)
+        },
         missed_footswitch: weigh(has_mines, MISSED_FOOTSWITCH_WEIGHT),
         jack: tap_jack_cost(elapsed),
         mine_fields: mines.fold(0, |fields, column| fields | 0b111 << (3 * column)),
@@ -342,15 +348,6 @@ struct RowBlock {
     // Bracketing holds with taps, by whether the left and the right side moved.
     bracket: [Words; 4],
 }
-
-const ROW_BLOCK: RowBlock = RowBlock {
-    reach: [[[0; LANES]; SOURCES]; MAX_PLACED],
-    entry: [[0; LANES]; 4],
-    hold_spots: [0; LANES],
-    jack_spots: [0; LANES],
-    held: [0; LANES],
-    bracket: [[0; LANES]; 4],
-};
 
 /// Gathers one bit per foot, each in that foot's byte, where keys hold moved feet.
 #[inline(always)]
@@ -437,10 +434,50 @@ struct Work {
     blocks: [RowBlock; MASK_BLOCKS],
 }
 
-/// Storage reused by every row of a chart. Clearing it costs more than solving a
-/// short chart of taps, so it waits for a row that needs it.
-#[derive(Default)]
-pub(super) struct SingleRows(Option<Work>);
+/// Storage reused by every row of a chart. Initialized in place via a cold
+/// out-of-line helper so `solve_row_wide` keeps a small stack frame without `__chkstk`.
+pub(super) struct SingleRows {
+    work: MaybeUninit<Work>,
+    ready: bool,
+}
+
+impl Default for SingleRows {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            work: MaybeUninit::uninit(),
+            ready: false,
+        }
+    }
+}
+
+impl SingleRows {
+    #[inline(always)]
+    fn work_mut(&mut self) -> &mut Work {
+        if !self.ready {
+            self.init_work();
+        }
+        // SAFETY: `init_work` initializes `found`, `best`, `keys`, and `blocks`.
+        unsafe { self.work.assume_init_mut() }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_work(&mut self) {
+        const _: () = assert!(VACANT == u16::MAX);
+        let ptr = self.work.as_mut_ptr();
+        // SAFETY: `ptr` points to valid aligned `Work` storage; `0xff` fills
+        // `found` with `VACANT` (`0xffff`) and `best` with `u64::MAX`, and `0`
+        // fills `keys` and `blocks` with zeros (all fields are plain integer arrays).
+        unsafe {
+            std::ptr::write_bytes(&raw mut (*ptr).found, 0xff, 1);
+            std::ptr::write_bytes(&raw mut (*ptr).best, 0xff, 1);
+            std::ptr::write_bytes(&raw mut (*ptr).keys, 0x00, 1);
+            std::ptr::write_bytes(&raw mut (*ptr).blocks, 0x00, 1);
+        }
+        self.ready = true;
+    }
+}
 
 /// What the feet of a state's last step mean for the next, by the highest byte of its
 /// key.
@@ -643,10 +680,12 @@ fn solve_row_in<V: Lanes>(
     let reach = row_reach::<V>(table, elapsed);
     let blocks = table.blocks[usize::from(placements.first)..].iter();
     let used = usize::from(placements.len).div_ceil(LANES);
-    for (out, block) in work.blocks.iter_mut().zip(blocks).take(used) {
-        if is_plain {
+    if is_plain {
+        for (out, block) in work.blocks.iter_mut().zip(blocks).take(used) {
             fill_row_block::<V, true>(out, block, &costs, &reach);
-        } else {
+        }
+    } else {
+        for (out, block) in work.blocks.iter_mut().zip(blocks).take(used) {
             fill_row_block::<V, false>(out, block, &costs, &reach);
         }
     }
@@ -688,20 +727,28 @@ fn solve_row_in<V: Lanes>(
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-fn solve_row_wide(
+#[inline(never)]
+pub(super) fn solve_row_wide(
     g: &mut StepParityGenerator,
-    table: &SingleTable,
-    work: &mut Work,
+    rows: &mut SingleRows,
     step: Step<'_>,
-) {
-    solve_row_in::<lanes::Wide>(g, table, work, step);
+) -> bool {
+    solve_row_with::<lanes::Wide>(g, rows, step)
 }
 
-/// Solves one row into `next_links`. Returns whether it could, which takes ordinary
-/// timing and costs.
-// Made eagerly, the working storage would be written for every row.
-#[allow(clippy::unnecessary_lazy_evaluations)]
-pub(super) fn solve_row(
+#[inline(never)]
+pub(super) fn solve_row_baseline(
+    g: &mut StepParityGenerator,
+    rows: &mut SingleRows,
+    step: Step<'_>,
+) -> bool {
+    solve_row_with::<lanes::Baseline>(g, rows, step)
+}
+
+/// Solves one row into `next_links` using lane vector `V`. Returns whether it could,
+/// which takes ordinary timing and costs.
+#[inline(always)]
+fn solve_row_with<V: Lanes>(
     g: &mut StepParityGenerator,
     rows: &mut SingleRows,
     step: Step<'_>,
@@ -713,20 +760,25 @@ pub(super) fn solve_row(
     if !solvable_gap(step.elapsed) || !g.prev_links.iter().all(valid_cost) {
         return false;
     }
-    let work = rows.0.get_or_insert_with(|| Work {
-        found: [VACANT; RESULTS],
-        best: [u64::MAX; MAX_STATES],
-        keys: [0; MAX_STATES],
-        blocks: [ROW_BLOCK; MASK_BLOCKS],
-    });
+    let work = rows.work_mut();
+    solve_row_in::<V>(g, table, work, step);
+    true
+}
+
+/// Solves one row into `next_links`. Returns whether it could, which takes ordinary
+/// timing and costs.
+#[cfg(test)]
+pub(super) fn solve_row(
+    g: &mut StepParityGenerator,
+    rows: &mut SingleRows,
+    step: Step<'_>,
+) -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 was just detected.
-        unsafe { solve_row_wide(g, table, work, step) };
-        return true;
+        return unsafe { solve_row_wide(g, rows, step) };
     }
-    solve_row_in::<lanes::Baseline>(g, table, work, step);
-    true
+    solve_row_baseline(g, rows, step)
 }
 
 #[cfg(test)]
@@ -832,7 +884,7 @@ mod tests {
                     solve_row_in::<lanes::Arrays>,
                 ] {
                     load_layer(&mut g, round, step.is_start);
-                    let (table, work) = (g.single_table.unwrap(), singles.0.as_mut().unwrap());
+                    let (table, work) = (g.single_table.unwrap(), singles.work_mut());
                     solve(&mut g, table, work, step);
                     assert_eq!(solved(&g), expected, "undetected, {row:?}, round {round}");
                 }

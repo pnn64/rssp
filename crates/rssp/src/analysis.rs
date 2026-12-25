@@ -397,12 +397,15 @@ fn parity_scratch<const LANES: usize>(
         .expect("parity scratch exists after initialization")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parity_outputs<const LANES: usize>(
     rows: &[[u8; LANES]],
     row_to_beat: &[f32],
     timing: &TimingData,
     has_holds: bool,
     scratch: &mut Option<step_parity::TimingRowsScratch<LANES>>,
+    entry: &ParsedChartEntry<'_>,
+    later: &[ParsedChartEntry<'_>],
     options: &AnalysisOptions,
 ) -> (
     step_parity::TechCounts,
@@ -418,7 +421,7 @@ fn parity_outputs<const LANES: usize>(
                 row_to_beat,
                 timing,
                 has_holds,
-                parity_scratch(scratch),
+                parity_scratch_for_simfile(scratch, entry, later),
             );
             (counts, Some(annotations))
         }
@@ -428,7 +431,7 @@ fn parity_outputs<const LANES: usize>(
                 row_to_beat,
                 timing,
                 has_holds,
-                parity_scratch(scratch),
+                parity_scratch_for_simfile(scratch, entry, later),
             ),
             None,
         ),
@@ -439,7 +442,7 @@ fn parity_outputs<const LANES: usize>(
                 row_to_beat,
                 timing,
                 has_holds,
-                parity_scratch(scratch),
+                parity_scratch_for_simfile(scratch, entry, later),
             )),
         ),
         (false, false) => (step_parity::TechCounts::default(), None),
@@ -578,6 +581,17 @@ fn minimize_typed<const L: usize>(
     }
 }
 
+fn max_same_type_note_bytes(
+    entry: &ParsedChartEntry<'_>,
+    later: &[ParsedChartEntry<'_>],
+) -> usize {
+    later
+        .iter()
+        .filter(|other| other.fields[0] == entry.fields[0])
+        .map(|other| other.note_data.len())
+        .fold(entry.note_data.len(), usize::max)
+}
+
 /// Makes room for the rows of a chart and of the longer ones of its type after it.
 fn reserve_rows<const L: usize>(
     rows: &mut stats::TypedRowsScratch<L>,
@@ -586,15 +600,24 @@ fn reserve_rows<const L: usize>(
 ) {
     let len = entry.note_data.len();
     if rows.row_capacity() < len / (L + 1) {
-        let same_type = later
-            .iter()
-            .filter(|other| other.fields[0] == entry.fields[0]);
-        rows.reserve_for_text(
-            same_type
-                .map(|other| other.note_data.len())
-                .fold(len, usize::max),
-        );
+        rows.reserve_for_text(max_same_type_note_bytes(entry, later));
     }
+}
+
+fn parity_scratch_for_simfile<'a, const LANES: usize>(
+    slot: &'a mut Option<step_parity::TimingRowsScratch<LANES>>,
+    entry: &ParsedChartEntry<'_>,
+    later: &[ParsedChartEntry<'_>],
+) -> &'a mut step_parity::TimingRowsScratch<LANES> {
+    let is_cold = slot.is_none();
+    let scratch = parity_scratch(slot);
+    if is_cold {
+        let max_len = max_same_type_note_bytes(entry, later);
+        if max_len > entry.note_data.len() {
+            scratch.reserve_for_simfile(max_len);
+        }
+    }
+    scratch
 }
 
 /// Processes a single chart's data to produce a `ChartSummary`.
@@ -983,6 +1006,8 @@ fn build_chart_summary<'a>(
                 timing,
                 has_hold_notes,
                 parity_scratch4,
+                entry,
+                later_entries,
                 options,
             );
             (tech_counts, timing_stats, note_annotations)
@@ -1007,6 +1032,8 @@ fn build_chart_summary<'a>(
                 timing,
                 has_hold_notes,
                 parity_scratch8,
+                entry,
+                later_entries,
                 options,
             );
             (tech_counts, timing_stats, note_annotations)
@@ -1545,10 +1572,7 @@ fn analyze_with_scratch_impl<T, MapNote: FnMut(ParsedChartNote) -> T>(
             }
             chart_summaries.push(summary);
             if let (Some(chart_notes), Some(map_note)) = (&mut chart_notes, &mut map_note) {
-                let raw_notes = scratch.chart_notes.drain();
-                let mut mapped_notes = Vec::with_capacity(raw_notes.len());
-                mapped_notes.extend(raw_notes.map(&mut **map_note));
-                chart_notes.push(mapped_notes);
+                chart_notes.push(scratch.chart_notes.drain_mapped(&mut **map_note));
             }
         }
     }

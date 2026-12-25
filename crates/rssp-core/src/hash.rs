@@ -95,7 +95,7 @@ impl<'a> Sha1Stream<'a> {
         separator: bool,
         pending_newline: &mut bool,
     ) {
-        let max_bytes = measure.len() * (LANES + 1) + usize::from(separator) * 2;
+        let max_bytes = measure.len() * (LANES + 1) + 2;
         if max_bytes > self.staging.len() - self.staging_len {
             self.flush();
         }
@@ -105,22 +105,38 @@ impl<'a> Sha1Stream<'a> {
             unsafe {
                 let base = self.staging.as_mut_ptr().cast::<u8>();
                 let mut dst = base.add(self.staging_len);
-                if let Some((first, rest)) = measure.split_first() {
+                if !measure.is_empty() {
                     if *pending_newline {
                         *dst = b'\n';
                         dst = dst.add(1);
                     }
-                    std::ptr::copy_nonoverlapping(first.as_ptr(), dst, LANES);
-                    dst = dst.add(LANES);
-                    for row in rest {
-                        *dst = b'\n';
-                        std::ptr::copy_nonoverlapping(row.as_ptr(), dst.add(1), LANES);
-                        dst = dst.add(LANES + 1);
+                    if LANES == 4 {
+                        let (rows4, []) = measure.as_flattened().as_chunks::<4>() else {
+                            unreachable!()
+                        };
+                        let (quads, rem) = rows4.as_chunks::<4>();
+                        for quad in quads {
+                            crate::stats::write_four_rows_4_nl(dst, quad);
+                            dst = dst.add(20);
+                        }
+                        for row in rem {
+                            std::ptr::copy_nonoverlapping(row.as_ptr(), dst, 4);
+                            *dst.add(4) = b'\n';
+                            dst = dst.add(5);
+                        }
+                    } else {
+                        for row in measure {
+                            std::ptr::copy_nonoverlapping(row.as_ptr(), dst, LANES);
+                            *dst.add(LANES) = b'\n';
+                            dst = dst.add(LANES + 1);
+                        }
                     }
                     if separator {
-                        *dst = b'\n';
-                        *dst.add(1) = b',';
-                        dst = dst.add(2);
+                        *dst = b',';
+                        dst = dst.add(1);
+                    } else {
+                        // Drop trailing newline after the last row.
+                        dst = dst.sub(1);
                     }
                     *pending_newline = true;
                 } else if separator {
@@ -586,13 +602,14 @@ const HEX_TABLE: [[u8; 2]; 256] = {
 };
 
 fn short_hex(digest: &[u8; 20]) -> String {
-    let mut out = String::with_capacity(16);
-    for &byte in &digest[..8] {
+    let mut buf = [0u8; 16];
+    for (dst, &byte) in buf.chunks_exact_mut(2).zip(&digest[..8]) {
         let hex = HEX_TABLE[byte as usize];
-        out.push(hex[0] as char);
-        out.push(hex[1] as char);
+        dst[0] = hex[0];
+        dst[1] = hex[1];
     }
-    out
+    // SAFETY: `HEX_TABLE` contains only ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(buf.to_vec()) }
 }
 
 #[must_use]
@@ -641,6 +658,7 @@ pub fn compute_note_data_hash_with_scratch(
     normalized_bpms: &str,
     scratch: &mut NoteHashScratch,
 ) -> String {
+    #[inline(never)]
     fn hash_lanes<const LANES: usize>(
         note_data: &[u8],
         normalized_bpms: &str,

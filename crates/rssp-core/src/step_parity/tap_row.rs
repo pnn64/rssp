@@ -457,7 +457,8 @@ fn settle_by_state(
 /// Solves consecutive plain taps from row `start` on, `elapsed` after the layer
 /// at `prev_start`, handing over to a precomputed run where one begins. Returns
 /// the first unsolved row and the start of the last layer.
-pub(super) fn solve_taps(
+#[inline(always)]
+fn solve_taps_dispatch<const WIDE: bool>(
     g: &mut StepParityGenerator,
     start: usize,
     prev_start: usize,
@@ -503,7 +504,15 @@ pub(super) fn solve_taps(
     let next = g.rows.get(start + 1);
     if shape.is_none() && next.is_some_and(|next| continues_run(next, &g.rows[start])) {
         settled = if let Some(settling) = g.settle_table {
-            tap_settle::settle_taps(g, table, settling, layer, (col, start + 1))
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if WIDE {
+                // SAFETY: caller enabled AVX2 when `WIDE` is true.
+                unsafe { tap_settle::settle_wide(g, table, settling, layer, (col, start + 1)) }
+            } else {
+                tap_settle::settle_baseline(g, table, settling, layer, (col, start + 1))
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            tap_settle::settle_baseline(g, table, settling, layer, (col, start + 1))
         } else {
             settle_by_state(g, states, table, settled, (layer, col))
         };
@@ -516,12 +525,57 @@ pub(super) fn solve_taps(
         shape,
     } = settled;
     if let Some(shape) = shape {
-        let run_end = tap_run::solve_tap_run(g, table, shape, solved);
+        let run_end = {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if WIDE {
+                // SAFETY: caller enabled AVX2 when `WIDE` is true.
+                unsafe { tap_run::solve_run_wide(g, table, shape, solved) }
+            } else {
+                tap_run::solve_run_baseline(g, table, shape, solved)
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            tap_run::solve_run_baseline(g, table, shape, solved)
+        };
         if run_end > solved {
             return Some((run_end, g.single_nodes.len() - tap_run::TAP_LAYER));
         }
     }
     Some((solved, layer_start))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(super) fn solve_taps_wide(
+    g: &mut StepParityGenerator,
+    start: usize,
+    prev_start: usize,
+    elapsed: f32,
+) -> Option<(usize, usize)> {
+    solve_taps_dispatch::<true>(g, start, prev_start, elapsed)
+}
+
+pub(super) fn solve_taps_baseline(
+    g: &mut StepParityGenerator,
+    start: usize,
+    prev_start: usize,
+    elapsed: f32,
+) -> Option<(usize, usize)> {
+    solve_taps_dispatch::<false>(g, start, prev_start, elapsed)
+}
+
+#[cfg(test)]
+pub(super) fn solve_taps(
+    g: &mut StepParityGenerator,
+    start: usize,
+    prev_start: usize,
+    elapsed: f32,
+) -> Option<(usize, usize)> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was just detected.
+        return unsafe { solve_taps_wide(g, start, prev_start, elapsed) };
+    }
+    solve_taps_baseline(g, start, prev_start, elapsed)
 }
 
 #[cfg(test)]

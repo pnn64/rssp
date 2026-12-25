@@ -143,7 +143,12 @@ pub struct ChartNotesScratch {
 impl ChartNotesScratch {
     fn begin(&mut self, lanes: usize, capacity: usize) {
         self.notes.clear();
-        self.notes.reserve(capacity);
+        if self.notes.capacity() < capacity {
+            // Buffer is empty, so allocating fresh avoids copying dead capacity
+            // while preserving amortized doubling across files.
+            let next_cap = capacity.max(self.notes.capacity().saturating_mul(2));
+            self.notes = Vec::with_capacity(next_cap);
+        }
         self.keysounds.positions.clear();
         self.keysounds.measure_start = 0;
         self.keysounds.first_row = 0;
@@ -261,6 +266,22 @@ impl ChartNotesScratch {
             }
             note
         })
+    }
+
+    /// Drains resolved events into a mapped `Vec` while retaining the scratch allocation.
+    pub fn drain_mapped<T>(&mut self, mut map_note: impl FnMut(ParsedChartNote) -> T) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.notes.len());
+        if self.keysounds.positions.is_empty() {
+            out.extend(
+                self.notes
+                    .iter()
+                    .map(|&raw| map_note(ParsedChartNote::from(raw))),
+            );
+            self.notes.clear();
+        } else {
+            out.extend(self.drain().map(map_note));
+        }
+        out
     }
 
     /// Capacity of the retained event buffer.
@@ -657,6 +678,12 @@ impl<const L: usize> RowCounter<L> {
             return None;
         };
         let masks = tap_masks(rows)?;
+        if masks == 0 {
+            if NOTES {
+                chart_notes.row_index += rows.len();
+            }
+            return Some((0, None));
+        }
         let totals = row_totals(masks);
         let [left, down, up, right] = totals.by_lane;
         let stats = &mut self.stats;
@@ -972,8 +999,17 @@ pub fn minimize_measure<const L: usize>(m: &mut Vec<[u8; L]>) {
     m.truncate(len);
 }
 
-fn reduce_rows<const L: usize>(m: &mut [[u8; L]]) -> usize {
-    let shift = measure_reduce_shift(m);
+#[inline(always)]
+const fn reduce_shift_from_nz(rows: usize, nz_or: usize) -> usize {
+    if rows < 2 {
+        0
+    } else {
+        (nz_or | rows).trailing_zeros() as usize
+    }
+}
+
+#[inline(always)]
+fn reduce_rows_with_shift<const L: usize>(m: &mut [[u8; L]], shift: usize) -> usize {
     if shift == 0 {
         return m.len();
     }
@@ -990,6 +1026,10 @@ fn reduce_rows<const L: usize>(m: &mut [[u8; L]]) -> usize {
         }
     }
     len
+}
+
+fn reduce_rows<const L: usize>(m: &mut [[u8; L]]) -> usize {
+    reduce_rows_with_shift(m, measure_reduce_shift(m))
 }
 
 #[inline(always)]
@@ -1014,12 +1054,303 @@ fn measure_reduce_shift<const L: usize>(m: &[[u8; L]]) -> usize {
     shift
 }
 
+const ROW_STEP: [f32; 193] = {
+    let mut table = [0.0f32; 193];
+    let mut r = 1usize;
+    while r <= 192 {
+        table[r] = 4.0 / r as f32;
+        r += 1;
+    }
+    table
+};
+
 #[inline(always)]
 fn append_row_beats(beats: &mut Vec<f32>, midx: usize, rows: usize) {
     if rows == 0 {
         return;
     }
-    crate::math::push_row_beats(beats, midx as f32 * 4.0, 4.0 / rows as f32, rows);
+    let step = if rows < ROW_STEP.len() {
+        ROW_STEP[rows]
+    } else {
+        4.0 / rows as f32
+    };
+    crate::math::push_row_beats(beats, midx as f32 * 4.0, step, rows);
+}
+
+/// Writes four 4-lane rows followed by newlines (20 bytes) using three word stores.
+///
+/// # Safety
+/// `dst` must be valid for writing at least 20 bytes.
+#[inline(always)]
+pub(crate) unsafe fn write_four_rows_4_nl(dst: *mut u8, rows: &[[u8; 4]; 4]) {
+    let r0 = u32::from_le_bytes(rows[0]);
+    let r1 = u32::from_le_bytes(rows[1]);
+    let r2 = u32::from_le_bytes(rows[2]);
+    let r3 = u32::from_le_bytes(rows[3]);
+    let w0 = u64::from(r0) | (0x0au64 << 32) | (u64::from(r1) << 40);
+    let w1 = (u64::from(r1) >> 24)
+        | (0x0au64 << 8)
+        | (u64::from(r2) << 16)
+        | (0x0au64 << 48)
+        | (u64::from(r3) << 56);
+    let w2 = (r3 >> 8) | (0x0au32 << 24);
+    // SAFETY: caller guarantees 20 writable bytes at `dst`.
+    unsafe {
+        dst.cast::<[u8; 8]>().write_unaligned(w0.to_le_bytes());
+        dst.add(8).cast::<[u8; 8]>().write_unaligned(w1.to_le_bytes());
+        dst.add(16).cast::<[u8; 4]>().write_unaligned(w2.to_le_bytes());
+    }
+}
+
+/// Reads consecutive 4-lane digit rows in 4-row batches (LF or CRLF) directly into `out`,
+/// updating `nz_or` with measure-local indices of non-zero rows.
+#[allow(clippy::too_many_lines)]
+#[inline(always)]
+fn read_plain_rows_4(
+    data: &[u8],
+    offset: &mut usize,
+    out: &mut Vec<[u8; 4]>,
+    measure_start: usize,
+    nz_or: &mut usize,
+) {
+    const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
+    let mut off = *offset;
+    let total = data.len();
+    let mut len = out.len();
+    let cap = out.capacity();
+    let mut row_idx = len - measure_start;
+    let mut nz = *nz_or;
+    let src = data.as_ptr();
+    let dst = out.as_mut_ptr();
+
+    // Fast LF 4-row batch loop (20 bytes -> 4 rows).
+    while off + 20 <= total && len + 4 <= cap {
+        // SAFETY: `off + 20 <= total` and `len + 4 <= cap`.
+        unsafe {
+            let p = src.add(off);
+            let nl = (*p.add(4) ^ b'\n')
+                | (*p.add(9) ^ b'\n')
+                | (*p.add(14) ^ b'\n')
+                | (*p.add(19) ^ b'\n');
+            if nl != 0 {
+                break;
+            }
+            let r0 = u32::from_le_bytes(p.cast::<[u8; 4]>().read_unaligned());
+            let r1 = u32::from_le_bytes(p.add(5).cast::<[u8; 4]>().read_unaligned());
+            let r2 = u32::from_le_bytes(p.add(10).cast::<[u8; 4]>().read_unaligned());
+            let r3 = u32::from_le_bytes(p.add(15).cast::<[u8; 4]>().read_unaligned());
+            let x0 = r0 ^ 0x3030_3030;
+            let x1 = r1 ^ 0x3030_3030;
+            let x2 = r2 ^ 0x3030_3030;
+            let x3 = r3 ^ 0x3030_3030;
+            let any = x0 | x1 | x2 | x3;
+            if any & 0xf8f8_f8f8 != 0 {
+                break;
+            }
+            dst.add(len).write(r0.to_le_bytes());
+            dst.add(len + 1).write(r1.to_le_bytes());
+            dst.add(len + 2).write(r2.to_le_bytes());
+            dst.add(len + 3).write(r3.to_le_bytes());
+            if any != 0 {
+                if x0 != 0 {
+                    nz |= row_idx;
+                }
+                if x1 != 0 {
+                    nz |= row_idx + 1;
+                }
+                if x2 != 0 {
+                    nz |= row_idx + 2;
+                }
+                if x3 != 0 {
+                    nz |= row_idx + 3;
+                }
+            }
+        }
+        off += 20;
+        len += 4;
+        row_idx += 4;
+    }
+
+    // Fast CRLF 4-row batch loop (24 bytes -> 4 rows).
+    while off + 24 <= total && len + 4 <= cap {
+        // SAFETY: `off + 24 <= total` and `len + 4 <= cap`.
+        unsafe {
+            let p = src.add(off);
+            let nl = (u16::from_le_bytes(p.add(4).cast::<[u8; 2]>().read_unaligned()) ^ CRLF)
+                | (u16::from_le_bytes(p.add(10).cast::<[u8; 2]>().read_unaligned()) ^ CRLF)
+                | (u16::from_le_bytes(p.add(16).cast::<[u8; 2]>().read_unaligned()) ^ CRLF)
+                | (u16::from_le_bytes(p.add(22).cast::<[u8; 2]>().read_unaligned()) ^ CRLF);
+            if nl != 0 {
+                break;
+            }
+            let r0 = u32::from_le_bytes(p.cast::<[u8; 4]>().read_unaligned());
+            let r1 = u32::from_le_bytes(p.add(6).cast::<[u8; 4]>().read_unaligned());
+            let r2 = u32::from_le_bytes(p.add(12).cast::<[u8; 4]>().read_unaligned());
+            let r3 = u32::from_le_bytes(p.add(18).cast::<[u8; 4]>().read_unaligned());
+            let x0 = r0 ^ 0x3030_3030;
+            let x1 = r1 ^ 0x3030_3030;
+            let x2 = r2 ^ 0x3030_3030;
+            let x3 = r3 ^ 0x3030_3030;
+            let any = x0 | x1 | x2 | x3;
+            if any & 0xf8f8_f8f8 != 0 {
+                break;
+            }
+            dst.add(len).write(r0.to_le_bytes());
+            dst.add(len + 1).write(r1.to_le_bytes());
+            dst.add(len + 2).write(r2.to_le_bytes());
+            dst.add(len + 3).write(r3.to_le_bytes());
+            if any != 0 {
+                if x0 != 0 {
+                    nz |= row_idx;
+                }
+                if x1 != 0 {
+                    nz |= row_idx + 1;
+                }
+                if x2 != 0 {
+                    nz |= row_idx + 2;
+                }
+                if x3 != 0 {
+                    nz |= row_idx + 3;
+                }
+            }
+        }
+        off += 24;
+        len += 4;
+        row_idx += 4;
+    }
+
+    // SAFETY: `len` rows were initialized in `out` within its capacity.
+    unsafe { out.set_len(len) };
+    *offset = off;
+    *nz_or = nz;
+}
+
+/// Reads consecutive 4-lane digit rows in 4-row batches (LF or CRLF) directly into
+/// `output` as `XXXX\n` text, updating `rows` and `nz_or`.
+#[allow(clippy::too_many_lines)]
+#[inline(always)]
+fn read_plain_text_rows_4(
+    data: &[u8],
+    offset: &mut usize,
+    output: &mut Vec<u8>,
+    rows: &mut usize,
+    nz_or: &mut usize,
+) {
+    const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
+    let mut off = *offset;
+    let total = data.len();
+    let mut len = output.len();
+    let cap = output.capacity();
+    let mut row_idx = *rows;
+    let mut nz = *nz_or;
+    let src = data.as_ptr();
+    let dst = output.as_mut_ptr();
+
+    // Fast LF 4-row batch loop: 20 input bytes equal the exact 20 output bytes.
+    while off + 20 <= total && len + 20 <= cap {
+        // SAFETY: `off + 20 <= total` and `len + 20 <= cap`.
+        unsafe {
+            let p = src.add(off);
+            let nl = (*p.add(4) ^ b'\n')
+                | (*p.add(9) ^ b'\n')
+                | (*p.add(14) ^ b'\n')
+                | (*p.add(19) ^ b'\n');
+            if nl != 0 {
+                break;
+            }
+            let r0 = u32::from_le_bytes(p.cast::<[u8; 4]>().read_unaligned());
+            let r1 = u32::from_le_bytes(p.add(5).cast::<[u8; 4]>().read_unaligned());
+            let r2 = u32::from_le_bytes(p.add(10).cast::<[u8; 4]>().read_unaligned());
+            let r3 = u32::from_le_bytes(p.add(15).cast::<[u8; 4]>().read_unaligned());
+            let x0 = r0 ^ 0x3030_3030;
+            let x1 = r1 ^ 0x3030_3030;
+            let x2 = r2 ^ 0x3030_3030;
+            let x3 = r3 ^ 0x3030_3030;
+            let any = x0 | x1 | x2 | x3;
+            if any & 0xf8f8_f8f8 != 0 {
+                break;
+            }
+            std::ptr::copy_nonoverlapping(p, dst.add(len), 20);
+            if any != 0 {
+                if x0 != 0 {
+                    nz |= row_idx;
+                }
+                if x1 != 0 {
+                    nz |= row_idx + 1;
+                }
+                if x2 != 0 {
+                    nz |= row_idx + 2;
+                }
+                if x3 != 0 {
+                    nz |= row_idx + 3;
+                }
+            }
+        }
+        off += 20;
+        len += 20;
+        row_idx += 4;
+    }
+
+    // Fast CRLF 4-row batch loop: 24 input bytes -> 20 LF output bytes in 3 stores.
+    while off + 24 <= total && len + 20 <= cap {
+        // SAFETY: `off + 24 <= total` and `len + 20 <= cap`.
+        unsafe {
+            let p = src.add(off);
+            let nl = (u16::from_le_bytes(p.add(4).cast::<[u8; 2]>().read_unaligned()) ^ CRLF)
+                | (u16::from_le_bytes(p.add(10).cast::<[u8; 2]>().read_unaligned()) ^ CRLF)
+                | (u16::from_le_bytes(p.add(16).cast::<[u8; 2]>().read_unaligned()) ^ CRLF)
+                | (u16::from_le_bytes(p.add(22).cast::<[u8; 2]>().read_unaligned()) ^ CRLF);
+            if nl != 0 {
+                break;
+            }
+            let r0 = u32::from_le_bytes(p.cast::<[u8; 4]>().read_unaligned());
+            let r1 = u32::from_le_bytes(p.add(6).cast::<[u8; 4]>().read_unaligned());
+            let r2 = u32::from_le_bytes(p.add(12).cast::<[u8; 4]>().read_unaligned());
+            let r3 = u32::from_le_bytes(p.add(18).cast::<[u8; 4]>().read_unaligned());
+            let x0 = r0 ^ 0x3030_3030;
+            let x1 = r1 ^ 0x3030_3030;
+            let x2 = r2 ^ 0x3030_3030;
+            let x3 = r3 ^ 0x3030_3030;
+            let any = x0 | x1 | x2 | x3;
+            if any & 0xf8f8_f8f8 != 0 {
+                break;
+            }
+            let w0 = u64::from(r0) | (0x0au64 << 32) | (u64::from(r1) << 40);
+            let w1 = (u64::from(r1) >> 24)
+                | (0x0au64 << 8)
+                | (u64::from(r2) << 16)
+                | (0x0au64 << 48)
+                | (u64::from(r3) << 56);
+            let w2 = (r3 >> 8) | (0x0au32 << 24);
+            let out_p = dst.add(len);
+            out_p.cast::<[u8; 8]>().write_unaligned(w0.to_le_bytes());
+            out_p.add(8).cast::<[u8; 8]>().write_unaligned(w1.to_le_bytes());
+            out_p.add(16).cast::<[u8; 4]>().write_unaligned(w2.to_le_bytes());
+            if any != 0 {
+                if x0 != 0 {
+                    nz |= row_idx;
+                }
+                if x1 != 0 {
+                    nz |= row_idx + 1;
+                }
+                if x2 != 0 {
+                    nz |= row_idx + 2;
+                }
+                if x3 != 0 {
+                    nz |= row_idx + 3;
+                }
+            }
+        }
+        off += 24;
+        len += 20;
+        row_idx += 4;
+    }
+
+    // SAFETY: `len` bytes were initialized in `output` within its capacity.
+    unsafe { output.set_len(len) };
+    *offset = off;
+    *rows = row_idx;
+    *nz_or = nz;
 }
 
 #[inline(always)]
@@ -1053,6 +1384,7 @@ impl Minimized {
 fn finalize_measure<const L: usize, const NOTES: bool>(
     rows: &mut Vec<[u8; L]>,
     start: usize,
+    shift: usize,
     out: &mut Minimized,
     counter: &mut RowCounter<L>,
     chart_notes: &mut ChartNotesScratch,
@@ -1061,7 +1393,7 @@ fn finalize_measure<const L: usize, const NOTES: bool>(
         out.densities.push(0);
         return 0;
     }
-    let kept = reduce_rows(&mut rows[start..]);
+    let kept = reduce_rows_with_shift(&mut rows[start..], shift);
     rows.truncate(start + kept);
     let rows = &rows[start..];
     let measure = out.densities.len();
@@ -1094,10 +1426,26 @@ fn finalize_measure<const L: usize, const NOTES: bool>(
     // SAFETY: `out.text` just reserved `bytes = rows.len() * (L + 1)` additional bytes.
     unsafe {
         let mut dst = out.text.as_mut_ptr().add(base);
-        for row in rows {
-            std::ptr::copy_nonoverlapping(row.as_ptr(), dst, L);
-            *dst.add(L) = b'\n';
-            dst = dst.add(L + 1);
+        if L == 4 {
+            let (rows4, []) = rows.as_flattened().as_chunks::<4>() else {
+                unreachable!()
+            };
+            let (quads, rem) = rows4.as_chunks::<4>();
+            for quad in quads {
+                write_four_rows_4_nl(dst, quad);
+                dst = dst.add(20);
+            }
+            for row in rem {
+                std::ptr::copy_nonoverlapping(row.as_ptr(), dst, 4);
+                *dst.add(4) = b'\n';
+                dst = dst.add(5);
+            }
+        } else {
+            for row in rows {
+                std::ptr::copy_nonoverlapping(row.as_ptr(), dst, L);
+                *dst.add(L) = b'\n';
+                dst = dst.add(L + 1);
+            }
         }
         out.text.set_len(base + bytes);
     }
@@ -1126,25 +1474,39 @@ fn minimize_text<const L: usize, const NOTES: bool>(
         last: (None, 0, 0),
     };
     let mut start = 0;
-    let mut finish_measure =
-        |rows: &mut Vec<[u8; L]>, start, out: &mut Minimized, notes: &mut ChartNotesScratch| {
-            let source_rows = rows.len() - start;
-            let kept_rows = finalize_measure::<L, NOTES>(rows, start, out, counter, notes);
-            if NOTES {
-                notes.keysounds.finish_measure(source_rows, kept_rows);
-            }
-        };
+    let mut nz_or = 0usize;
+    let mut finish_measure = |rows: &mut Vec<[u8; L]>,
+                              start: usize,
+                              nz: usize,
+                              out: &mut Minimized,
+                              notes: &mut ChartNotesScratch| {
+        let source_rows = rows.len() - start;
+        let shift = reduce_shift_from_nz(source_rows, nz);
+        let kept_rows = finalize_measure::<L, NOTES>(rows, start, shift, out, counter, notes);
+        if NOTES {
+            notes.keysounds.finish_measure(source_rows, kept_rows);
+        }
+    };
 
     let mut line_off = 0usize;
     loop {
+        if L == 4 {
+            // SAFETY: when `L == 4`, `Vec<[u8; L]>` and `Vec<[u8; 4]>` are the exact same type.
+            let rows4 = unsafe { &mut *std::ptr::from_mut(rows).cast::<Vec<[u8; 4]>>() };
+            read_plain_rows_4(data, &mut line_off, rows4, start, &mut nz_or);
+        }
         if let Some(row) = next_cells(data, &mut line_off) {
+            if !is_all_zero(row) {
+                nz_or |= rows.len() - start;
+            }
             rows.push(*row);
             continue;
         }
         if next_comma(data, &mut line_off) {
-            finish_measure(rows, start, &mut out, chart_notes);
+            finish_measure(rows, start, nz_or, &mut out, chart_notes);
             out.text.extend_from_slice(b",\n");
             start = rows.len();
+            nz_or = 0;
             continue;
         }
         let Some(raw) = next_line(data, &mut line_off) else {
@@ -1157,22 +1519,30 @@ fn minimize_text<const L: usize, const NOTES: bool>(
 
         match line[0] {
             b',' => {
-                finish_measure(rows, start, &mut out, chart_notes);
+                finish_measure(rows, start, nz_or, &mut out, chart_notes);
                 out.text.extend_from_slice(b",\n");
                 start = rows.len();
+                nz_or = 0;
             }
             b';' => {
-                finish_measure(rows, start, &mut out, chart_notes);
+                finish_measure(rows, start, nz_or, &mut out, chart_notes);
                 return out;
             }
-            _ if NOTES => {
-                let row = rows.len() - start;
-                rows.push(chart_notes.keysounds.parse_row(line, row));
+            _ => {
+                let row_idx = rows.len() - start;
+                let row = if NOTES {
+                    chart_notes.keysounds.parse_row(line, row_idx)
+                } else {
+                    parse_note_row(line)
+                };
+                if !is_all_zero(&row) {
+                    nz_or |= row_idx;
+                }
+                rows.push(row);
             }
-            _ => rows.push(parse_note_row(line)),
         }
     }
-    finish_measure(rows, start, &mut out, chart_notes);
+    finish_measure(rows, start, nz_or, &mut out, chart_notes);
     out
 }
 
@@ -1202,7 +1572,8 @@ fn minimize_routine_core<const L: usize, const NOTES: bool>(
         }
         let start = rows.len();
         chart.append_measure(measure, None, rows);
-        finalize_measure::<L, NOTES>(rows, start, &mut out, counter, chart_notes);
+        let shift = measure_reduce_shift(&rows[start..]);
+        finalize_measure::<L, NOTES>(rows, start, shift, &mut out, counter, chart_notes);
     }
     if out.densities.is_empty() {
         out.densities.push(0);
@@ -1284,31 +1655,6 @@ fn push_row_text<const L: usize>(output: &mut Vec<u8>, row: &[u8; L]) {
     }
 }
 
-fn reduce_output_measure<const L: usize>(output: &mut Vec<u8>, start: usize, rows: usize) -> usize {
-    if rows < 2 {
-        return rows;
-    }
-    let stride = L + 1;
-    assert!(start + rows * stride <= output.len());
-    let mut shift = 0usize;
-    let mut step = 2usize;
-    let base = output.as_ptr();
-    for _ in 0..rows.trailing_zeros() {
-        let mut row = step / 2;
-        while row < rows {
-            // SAFETY: `start + rows * stride <= output.len()` was asserted above and `row < rows`.
-            let cell = unsafe { &*(base.add(start + row * stride).cast::<[u8; L]>()) };
-            if !is_all_zero(cell) {
-                return compact_output_rows::<L>(output, start, rows, shift);
-            }
-            row += step;
-        }
-        shift += 1;
-        step <<= 1;
-    }
-    compact_output_rows::<L>(output, start, rows, shift)
-}
-
 fn compact_output_rows<const L: usize>(
     output: &mut Vec<u8>,
     start: usize,
@@ -1339,6 +1685,7 @@ fn finish_text_measure<const L: usize, const BEATS: bool, const NOTES: bool>(
     out: &mut Minimized,
     start: usize,
     source_rows: usize,
+    nz_or: usize,
     counter: &mut RowCounter<L>,
     chart_notes: &mut ChartNotesScratch,
 ) {
@@ -1347,7 +1694,8 @@ fn finish_text_measure<const L: usize, const BEATS: bool, const NOTES: bool>(
         return;
     }
     let measure = out.densities.len();
-    let rows = reduce_output_measure::<L>(&mut out.text, start, source_rows);
+    let shift = reduce_shift_from_nz(source_rows, nz_or);
+    let rows = compact_output_rows::<L>(&mut out.text, start, source_rows, shift);
     if NOTES {
         chart_notes.keysounds.finish_measure(source_rows, rows);
     }
@@ -1357,17 +1705,17 @@ fn finish_text_measure<const L: usize, const BEATS: bool, const NOTES: bool>(
     let (mut density, mut last_object) = (0, None);
     let stride = L + 1;
     debug_assert!(start + rows * stride <= out.text.len());
-    // SAFETY: `reduce_output_measure` keeps exactly `rows` rows of `L + 1` bytes starting at `start`.
+    // SAFETY: `compact_output_rows` keeps exactly `rows` rows of `L + 1` bytes starting at `start`.
     let base = unsafe { out.text.as_ptr().add(start) };
     let mut index = 0usize;
     if L == 4 && !NOTES && !counter.in_hold {
+        let mut p = base;
         while index < rows {
-            // SAFETY: `index < rows` and `L == 4`, so 4 bytes at `base + index * 5` are valid.
-            let w =
-                u32::from_le(unsafe { base.add(index * 5).cast::<u32>().read_unaligned() })
-                    ^ 0x3030_3030;
+            // SAFETY: `index < rows` and `L == 4`, so 4 bytes at `p = base + index * 5` are valid.
+            let w = u32::from_le(unsafe { p.cast::<u32>().read_unaligned() }) ^ 0x3030_3030;
             if w == 0 {
                 index += 1;
+                p = unsafe { p.add(5) };
                 continue;
             }
             if w & !0x0101_0101 == 0 {
@@ -1376,6 +1724,7 @@ fn finish_text_measure<const L: usize, const BEATS: bool, const NOTES: bool>(
                 density += 1;
                 last_object = Some(index);
                 index += 1;
+                p = unsafe { p.add(5) };
                 continue;
             }
             break;
@@ -1409,10 +1758,16 @@ fn minimize_rows_direct<const L: usize, const BEATS: bool, const NOTES: bool>(
         last: (None, 0, 0),
     };
     let mut counter = RowCounter::<L>::new();
-    let (mut start, mut rows) = (0usize, 0usize);
+    let (mut start, mut rows, mut nz_or) = (0usize, 0usize, 0usize);
     let mut line_off = 0usize;
     loop {
+        if L == 4 {
+            read_plain_text_rows_4(data, &mut line_off, &mut out.text, &mut rows, &mut nz_or);
+        }
         if let Some(row) = next_cells::<L>(data, &mut line_off) {
+            if !is_all_zero(row) {
+                nz_or |= rows;
+            }
             push_row_text(&mut out.text, row);
             rows += 1;
             continue;
@@ -1422,11 +1777,12 @@ fn minimize_rows_direct<const L: usize, const BEATS: bool, const NOTES: bool>(
                 &mut out,
                 start,
                 rows,
+                nz_or,
                 &mut counter,
                 chart_notes,
             );
             out.text.extend_from_slice(b",\n");
-            (start, rows) = (out.text.len(), 0);
+            (start, rows, nz_or) = (out.text.len(), 0, 0);
             continue;
         }
         let Some(raw) = next_line(data, &mut line_off) else {
@@ -1442,11 +1798,12 @@ fn minimize_rows_direct<const L: usize, const BEATS: bool, const NOTES: bool>(
                     &mut out,
                     start,
                     rows,
+                    nz_or,
                     &mut counter,
                     chart_notes,
                 );
                 out.text.extend_from_slice(b",\n");
-                (start, rows) = (out.text.len(), 0);
+                (start, rows, nz_or) = (out.text.len(), 0, 0);
             }
             b';' => break,
             _ => {
@@ -1455,12 +1812,22 @@ fn minimize_rows_direct<const L: usize, const BEATS: bool, const NOTES: bool>(
                 } else {
                     parse_note_row(line)
                 };
+                if !is_all_zero(&row) {
+                    nz_or |= rows;
+                }
                 push_row_text::<L>(&mut out.text, &row);
                 rows += 1;
             }
         }
     }
-    finish_text_measure::<L, BEATS, NOTES>(&mut out, start, rows, &mut counter, chart_notes);
+    finish_text_measure::<L, BEATS, NOTES>(
+        &mut out,
+        start,
+        rows,
+        nz_or,
+        &mut counter,
+        chart_notes,
+    );
     if NOTES {
         chart_notes.finish();
     }
@@ -1795,7 +2162,7 @@ pub(crate) fn for_each_minimized_measure<const L: usize, F>(data: &[u8], mut on_
 where
     F: FnMut(usize, &[[u8; L]], bool),
 {
-    let mut measure = Vec::with_capacity(64);
+    let mut measure = Vec::with_capacity(192);
     for_each_minimized_measure_in(data, &mut measure, &mut on_measure);
 }
 
@@ -1808,19 +2175,30 @@ pub(crate) fn for_each_minimized_measure_in<const L: usize, F>(
     F: FnMut(usize, &[[u8; L]], bool),
 {
     measure.clear();
-    measure.reserve(64);
-    let (mut measure_idx, mut done) = (0usize, false);
+    measure.reserve(192);
+    let (mut measure_idx, mut done, mut nz_or) = (0usize, false, 0usize);
 
     let mut line_off = 0usize;
     loop {
+        if L == 4 {
+            // SAFETY: when `L == 4`, `Vec<[u8; L]>` and `Vec<[u8; 4]>` are the exact same type.
+            let measure4 = unsafe { &mut *std::ptr::from_mut(measure).cast::<Vec<[u8; 4]>>() };
+            read_plain_rows_4(data, &mut line_off, measure4, 0, &mut nz_or);
+        }
         if let Some(row) = next_cells(data, &mut line_off) {
+            if !is_all_zero(row) {
+                nz_or |= measure.len();
+            }
             measure.push(*row);
             continue;
         }
         if next_comma(data, &mut line_off) {
-            minimize_measure(measure);
+            let shift = reduce_shift_from_nz(measure.len(), nz_or);
+            let len = reduce_rows_with_shift(measure, shift);
+            measure.truncate(len);
             on_measure(measure_idx, measure.as_slice(), true);
             measure.clear();
+            nz_or = 0;
             measure_idx += 1;
             continue;
         }
@@ -1834,23 +2212,36 @@ pub(crate) fn for_each_minimized_measure_in<const L: usize, F>(
 
         match line[0] {
             b',' => {
-                minimize_measure(measure);
+                let shift = reduce_shift_from_nz(measure.len(), nz_or);
+                let len = reduce_rows_with_shift(measure, shift);
+                measure.truncate(len);
                 on_measure(measure_idx, measure.as_slice(), true);
                 measure.clear();
+                nz_or = 0;
                 measure_idx += 1;
             }
             b';' => {
-                minimize_measure(measure);
+                let shift = reduce_shift_from_nz(measure.len(), nz_or);
+                let len = reduce_rows_with_shift(measure, shift);
+                measure.truncate(len);
                 on_measure(measure_idx, measure.as_slice(), false);
                 done = true;
                 break;
             }
-            _ => measure.push(parse_note_row(line)),
+            _ => {
+                let row = parse_note_row(line);
+                if !is_all_zero(&row) {
+                    nz_or |= measure.len();
+                }
+                measure.push(row);
+            }
         }
     }
 
     if !done {
-        minimize_measure(measure);
+        let shift = reduce_shift_from_nz(measure.len(), nz_or);
+        let len = reduce_rows_with_shift(measure, shift);
+        measure.truncate(len);
         on_measure(measure_idx, measure.as_slice(), false);
     }
 }
@@ -1947,6 +2338,7 @@ const fn digit_word_has_note8(digits: u64) -> bool {
     ((b0 ^ b1 ^ b2) & !(b0 & b1 & b2)) != 0
 }
 
+#[allow(clippy::too_many_lines)]
 fn visit_spacing_impl<const L: usize, E, F>(data: &[u8], mut visit: F) -> Result<(), E>
 where
     F: FnMut(bool) -> Result<(), E>,
@@ -1955,34 +2347,95 @@ where
     let mut line_off = 0usize;
     let len = data.len();
     loop {
+        if !spaced {
+            let Some(rest) = data.get(line_off..) else {
+                break;
+            };
+            let Some(rel) = find_any(rest, *b",;/") else {
+                break;
+            };
+            let pos = line_off + rel;
+            match data[pos] {
+                b',' => {
+                    visit(false)?;
+                    spaced = true;
+                    line_off = pos + 1;
+                    if data.get(line_off) == Some(&b'\n') {
+                        line_off += 1;
+                    }
+                    continue;
+                }
+                b';' => {
+                    visit(false)?;
+                    done = true;
+                    break;
+                }
+                _ => {
+                    // Slash: let `next_line` handle comments (`//`) vs lone `/`.
+                    line_off = pos;
+                }
+            }
+        }
         // Fast path for minimized charts: plain LF-terminated digit rows (`0..=7`)
         // and `,\n` measure separators avoid `next_line` + `find_any` scans.
-        if L == 4 && line_off + 5 <= len {
-            let b0 = data[line_off];
-            if b0 == b',' && data[line_off + 1] == b'\n' {
-                visit(spaced)?;
-                spaced = true;
-                line_off += 2;
+        if L == 4 {
+            // 4-row LF batch fast path for equally-spaced tap streams (20 bytes/iter).
+            while spaced && line_off + 20 <= len {
+                // SAFETY: `line_off + 20 <= len`.
+                unsafe {
+                    let p = data.as_ptr().add(line_off);
+                    let nl = (*p.add(4) ^ b'\n')
+                        | (*p.add(9) ^ b'\n')
+                        | (*p.add(14) ^ b'\n')
+                        | (*p.add(19) ^ b'\n');
+                    if nl != 0 {
+                        break;
+                    }
+                    let d0 = u32::from_le_bytes(p.cast::<[u8; 4]>().read_unaligned()) ^ 0x3030_3030;
+                    let d1 =
+                        u32::from_le_bytes(p.add(5).cast::<[u8; 4]>().read_unaligned()) ^ 0x3030_3030;
+                    let d2 = u32::from_le_bytes(p.add(10).cast::<[u8; 4]>().read_unaligned())
+                        ^ 0x3030_3030;
+                    let d3 = u32::from_le_bytes(p.add(15).cast::<[u8; 4]>().read_unaligned())
+                        ^ 0x3030_3030;
+                    if (d0 | d1 | d2 | d3) & !0x0101_0101 != 0 {
+                        break;
+                    }
+                    line_off += 20;
+                    if d0 == 0 || d1 == 0 || d2 == 0 || d3 == 0 {
+                        spaced = false;
+                        break;
+                    }
+                }
+            }
+            if !spaced {
                 continue;
             }
-            if data[line_off + 4] == b'\n' {
-                let w = u32::from_le_bytes([
-                    b0,
-                    data[line_off + 1],
-                    data[line_off + 2],
-                    data[line_off + 3],
-                ]);
-                let d = w ^ 0x3030_3030;
-                if d & 0xf8f8_f8f8 == 0 {
-                    if spaced {
+            if line_off + 5 <= len {
+                let b0 = data[line_off];
+                if b0 == b',' && data[line_off + 1] == b'\n' {
+                    visit(spaced)?;
+                    spaced = true;
+                    line_off += 2;
+                    continue;
+                }
+                if data[line_off + 4] == b'\n' {
+                    let w = u32::from_le_bytes([
+                        b0,
+                        data[line_off + 1],
+                        data[line_off + 2],
+                        data[line_off + 3],
+                    ]);
+                    let d = w ^ 0x3030_3030;
+                    if d & 0xf8f8_f8f8 == 0 {
                         if d == 0 {
                             spaced = false;
                         } else if d & !0x0101_0101 != 0 {
                             spaced = digit_word_has_note4(d);
                         }
+                        line_off += 5;
+                        continue;
                     }
-                    line_off += 5;
-                    continue;
                 }
             }
         } else if L == 8 && line_off + 9 <= len {

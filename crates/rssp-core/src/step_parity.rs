@@ -15,7 +15,7 @@ mod tap_settle;
 mod tap_tech;
 
 use tap_run::WideRows;
-use tap_tech::{LEAD_ROWS, TALLY_ROWS, TapTally};
+use tap_tech::TapTally;
 
 const INVALID_COLUMN: i8 = -1;
 const CLM_SECOND_INVALID: f32 = -1.0;
@@ -164,9 +164,14 @@ const fn row_map_new() -> RowStateMap {
     }
 }
 
-fn row_map_cap(expected: usize) -> usize {
-    let target = expected.saturating_mul(2).max(ROW_MAP_MIN_CAP);
-    let mut cap = ROW_MAP_MIN_CAP;
+fn row_map_cap<const COLS: usize>(expected: usize) -> usize {
+    let min_cap = if COLS == MAX_COLUMNS {
+        1024
+    } else {
+        ROW_MAP_MIN_CAP
+    };
+    let target = expected.saturating_mul(2).max(min_cap);
+    let mut cap = min_cap;
     while cap < target && cap <= (usize::MAX >> 1) {
         cap <<= 1;
     }
@@ -177,7 +182,7 @@ fn row_map_reset<const COLS: usize, const LAYER_LOCAL: bool>(
     map: &mut RowStateMap,
     expected: usize,
 ) {
-    let need = row_map_cap(expected);
+    let need = row_map_cap::<COLS>(expected);
     if need > map.entries.len() {
         map.entries.resize(need, RowMapEntry::default());
         map.mask = need - 1;
@@ -601,7 +606,7 @@ const SINGLE_STATE_COUNT: usize = 1 << 12;
 // Covers the state bound of every row that places a foot.
 const SINGLE_WORK_CAP: usize = 192;
 // Layers of most double charts, whose first ones are too small to grow from.
-const DOUBLE_WORK_CAP: usize = 128;
+const DOUBLE_WORK_CAP: usize = 512;
 // Ways the unplaced feet can occupy the columns a row leaves open, by the number
 // of open columns: each open column holds one of as many feet, or none.
 const OPEN_COLUMN_STATES: [usize; SINGLE_COLS + 1] = [1, 2, 7, 34, 209];
@@ -1297,6 +1302,35 @@ impl RowBlock {
         if self.filled.count_ones() < MIN_TIMED_ROWS || !can_time_block(beats) {
             return false;
         }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        ))]
+        if beats.len() == ROW_BLOCK {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86 as simd;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64 as simd;
+            // SAFETY: SSE2 is enabled; `beats`, `self.rows`, and `self.beats` each hold 16 elements.
+            // `can_time_block` guarantees `0.0 <= beat < 65_536.0`, so `beat * 48.0 < 2^22`
+            // and `_mm_cvtps_epi32` matches `lrint_small` bit-for-bit under IEEE round-to-even.
+            unsafe {
+                let scale = simd::_mm_set1_ps(ROWS_PER_BEAT as f32);
+                let src = beats.as_ptr();
+                let dst_r = self.rows.as_mut_ptr();
+                let dst_b = self.beats.as_mut_ptr();
+                for off in [0usize, 4, 8, 12] {
+                    let b = simd::_mm_loadu_ps(src.add(off));
+                    let r = simd::_mm_cvtps_epi32(simd::_mm_mul_ps(b, scale));
+                    simd::_mm_storeu_si128(dst_r.add(off).cast(), r);
+                    let qb = simd::_mm_div_ps(simd::_mm_cvtepi32_ps(r), scale);
+                    simd::_mm_storeu_ps(dst_b.add(off), qb);
+                }
+            }
+            let is_blank = |index: usize| self.filled >> index & 1 == 0;
+            cursor.times_for_rows_with_beats(&self.rows, &self.beats, &mut self.seconds, is_blank);
+            return true;
+        }
         for (row, &beat) in self.rows.iter_mut().zip(beats) {
             *row = crate::math::lrint_small(beat * ROWS_PER_BEAT as f32);
         }
@@ -1304,8 +1338,13 @@ impl RowBlock {
             *beat = row as f32 / ROWS_PER_BEAT as f32;
         }
         let is_blank = |index: usize| self.filled >> index & 1 == 0;
-        let (rows, seconds) = (&self.rows[..beats.len()], &mut self.seconds[..beats.len()]);
-        cursor.times_for_rows(rows, seconds, is_blank);
+        let len = beats.len();
+        cursor.times_for_rows_with_beats(
+            &self.rows[..len],
+            &self.beats[..len],
+            &mut self.seconds[..len],
+            is_blank,
+        );
         true
     }
 
@@ -1517,10 +1556,12 @@ fn parity_analyze_sparse<const LANES: usize>(
     has_holds: bool,
 ) -> bool {
     parity_reset(g, LANES);
-    // Counting in `u32`, as wide as a row, keeps this loop dense when vectorized.
-    let is_filled = |row: &[u8; LANES]| u32::from(*row != [b'0'; LANES]);
-    let filled = rows.iter().map(is_filled).sum::<u32>();
-    g.rows.reserve(filled as usize);
+    if g.rows.capacity() < rows.len() {
+        // Counting in `u32`, as wide as a row, keeps this loop dense when vectorized.
+        let is_filled = |row: &[u8; LANES]| u32::from(*row != [b'0'; LANES]);
+        let filled = rows.iter().map(is_filled).sum::<u32>();
+        g.rows.reserve(filled as usize);
+    }
     let is_fixed = if has_holds {
         fill_hold_ends(rows, row_to_beat, hold_ends);
         false
@@ -1755,9 +1796,13 @@ const fn single_layer_bound(active_mask: u8, hold_mask: u8, perm_count: usize) -
 }
 
 // Dynamic-programming transitions stay together to preserve the allocation-free
-// row loop and make state updates auditable.
+// row loop and make state updates auditable. Dispatching AVX2 once per chart
+// eliminates per-row/per-run feature detection and SSE/AVX transition overhead.
 #[allow(clippy::too_many_lines)]
-fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usize> {
+#[inline(never)]
+fn parity_dp_rows_in<const COLS: usize, const WIDE: bool>(
+    g: &mut StepParityGenerator,
+) -> Option<usize> {
     debug_assert_eq!(g.column_count, COLS);
     if COLS != 4 {
         // Runs of taps keep a word where backtracking stores the key of a row.
@@ -1778,9 +1823,25 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
         let row = g.rows[i];
         let elapsed = row.second - prev_second;
         let taps = if COLS == 4 {
-            tap_row::solve_taps(g, i, prev_start, elapsed)
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if WIDE {
+                // SAFETY: caller detected AVX2 when `WIDE` is true.
+                unsafe { tap_row::solve_taps_wide(g, i, prev_start, elapsed) }
+            } else {
+                tap_row::solve_taps_baseline(g, i, prev_start, elapsed)
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            tap_row::solve_taps_baseline(g, i, prev_start, elapsed)
         } else {
-            tap_list::solve_taps(g, i, prev_start)
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if WIDE {
+                // SAFETY: caller detected AVX2 when `WIDE` is true.
+                unsafe { tap_list::solve_taps_wide(g, i, prev_start) }
+            } else {
+                tap_list::solve_taps_with::<lanes::Baseline>(g, i, prev_start)
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            tap_list::solve_taps_with::<lanes::Baseline>(g, i, prev_start)
         };
         if let Some((solved, start)) = taps {
             (i, prev_start) = (solved, start);
@@ -1803,18 +1864,24 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
         g.next_links.clear();
         g.next_links.reserve(layer_estimate);
 
-        let solved = COLS == 4
-            && single_row::solve_row(
-                g,
-                &mut singles,
-                single_row::Step {
-                    row: &row,
-                    prev_start,
-                    is_start: prev_start == start_id,
-                    elapsed,
-                    after_live_hold: prev_row_has_live_hold,
-                },
-            );
+        let solved = COLS == 4 && {
+            let step = single_row::Step {
+                row: &row,
+                prev_start,
+                is_start: prev_start == start_id,
+                elapsed,
+                after_live_hold: prev_row_has_live_hold,
+            };
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if WIDE {
+                // SAFETY: caller detected AVX2 when `WIDE` is true.
+                unsafe { single_row::solve_row_wide(g, &mut singles, step) }
+            } else {
+                single_row::solve_row_baseline(g, &mut singles, step)
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            single_row::solve_row_baseline(g, &mut singles, step)
+        };
         if !solved {
             row_map_reset::<COLS, true>(&mut g.state_map, layer_estimate);
             let solve = if row_ctx.has_hold || row_ctx.mine_mask != 0 {
@@ -1853,6 +1920,19 @@ fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usiz
         .enumerate()
         .min_by(|(_, a), (_, b)| a.cost.total_cmp(&b.cost))
         .map(|(index, _)| prev_start + index)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usize> {
+    if is_x86_feature_detected!("avx2") {
+        return parity_dp_rows_in::<COLS, true>(g);
+    }
+    parity_dp_rows_in::<COLS, false>(g)
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn parity_dp_rows<const COLS: usize>(g: &mut StepParityGenerator) -> Option<usize> {
+    parity_dp_rows_in::<COLS, false>(g)
 }
 
 fn parity_backtrack<const COLS: usize>(g: &mut StepParityGenerator, mut cur: usize) -> bool {
@@ -2087,13 +2167,7 @@ fn calculate_tech_counts(
     };
     classify(1);
     let mut taps = TapTally::new(layout, tap_tech);
-    for start in (LEAD_ROWS..rows.len()).step_by(TALLY_ROWS) {
-        let mut others = taps.count(rows, keys, start);
-        while others != 0 {
-            classify(start + others.trailing_zeros() as usize);
-            others &= others - 1;
-        }
-    }
+    taps.count_all(rows, keys, classify);
     out += taps.total();
     out
 }
@@ -2963,6 +3037,21 @@ pub fn analyze_timing_lanes(
 pub struct TimingRowsScratch<const LANES: usize> {
     generator: StepParityGenerator,
     hold_ends: Vec<f32>,
+}
+
+impl<const LANES: usize> TimingRowsScratch<LANES> {
+    /// Pre-sizes row storage once when a cold scratch sees larger later charts
+    /// of the same type in the simfile, avoiding repeated growth across ascending
+    /// difficulties without over-allocating on sparse or marathon charts.
+    pub fn reserve_for_simfile(&mut self, max_note_bytes: usize) {
+        let est_rows = (max_note_bytes / ((LANES + 1) * 10)).min(2_048);
+        if est_rows > self.generator.rows.capacity() {
+            self.generator.rows.reserve_exact(est_rows);
+        }
+        if LANES != SINGLE_COLS && est_rows > self.generator.single_nodes.capacity() {
+            self.generator.single_nodes.reserve_exact(est_rows);
+        }
+    }
 }
 
 #[must_use]

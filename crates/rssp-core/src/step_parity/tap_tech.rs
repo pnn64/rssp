@@ -14,10 +14,10 @@ use super::{
 
 /// Taps that determine the tech of the last.
 const WINDOW: usize = 3;
-/// Rows that are counted together.
-pub(super) const TALLY_ROWS: usize = 32;
+/// Rows that are counted together in the scalar fallback.
+const TALLY_ROWS: usize = 32;
 /// Rows before the first that a block needs to see.
-pub(super) const LEAD_ROWS: usize = WINDOW - 1;
+const LEAD_ROWS: usize = WINDOW - 1;
 const BLOCK_ROWS: usize = LEAD_ROWS + TALLY_ROWS;
 /// Kinds of tech that a tap can have, one bit each in its outcome.
 const KINDS: usize = 7;
@@ -149,7 +149,7 @@ unsafe fn step_chunk_avx2<const BITS: i32, const TABLE_LEN: usize>(
     c_next: avx_simd::__m256i,
     h_next: avx_simd::__m256i,
     s_next: avx_simd::__m256,
-) -> avx_simd::__m256i {
+) -> (avx_simd::__m256i, u32) {
     let mask = (TABLE_LEN - 1) as i32;
     let cross_c = avx_simd::_mm256_permute2x128_si256::<0x21>(c0, c_next);
     let c1 = avx_simd::_mm256_alignr_epi8::<4>(cross_c, c0);
@@ -189,7 +189,7 @@ unsafe fn step_chunk_avx2<const BITS: i32, const TABLE_LEN: usize>(
     ));
     let kinds = avx_simd::_mm256_or_si256(
         avx_simd::_mm256_or_si256(
-            avx_simd::_mm256_set1_epi32(i32::from(CROSSOVERS | COVERED)),
+            avx_simd::_mm256_set1_epi32(i32::from(CROSSOVERS)),
             avx_simd::_mm256_and_si256(m_sw, avx_simd::_mm256_set1_epi32(i32::from(SWITCHES))),
         ),
         avx_simd::_mm256_or_si256(
@@ -197,17 +197,31 @@ unsafe fn step_chunk_avx2<const BITS: i32, const TABLE_LEN: usize>(
             avx_simd::_mm256_and_si256(m_jk, avx_simd::_mm256_set1_epi32(i32::from(JACKS))),
         ),
     );
-    let cov_bit = avx_simd::_mm256_and_si256(
-        avx_simd::_mm256_and_si256(avx_simd::_mm256_and_si256(h0, h1), h2),
-        avx_simd::_mm256_set1_epi32(1),
-    );
-    let cov_mask = avx_simd::_mm256_sub_epi32(avx_simd::_mm256_setzero_si256(), cov_bit);
+    let cov_sign = avx_simd::_mm256_slli_epi32::<31>(avx_simd::_mm256_and_si256(
+        avx_simd::_mm256_and_si256(h0, h1),
+        h2,
+    ));
+    let cov_mask_bits =
+        avx_simd::_mm256_movemask_ps(avx_simd::_mm256_castsi256_ps(cov_sign)).cast_unsigned();
+    let cov_mask = avx_simd::_mm256_srai_epi32::<31>(cov_sign);
     let counted = avx_simd::_mm256_and_si256(kinds, cov_mask);
-    // Low byte of each lane holds the outcome; upper 24 bits are zeroed by `counted`.
-    avx_simd::_mm256_and_si256(
-        avx_simd::_mm256_or_si256(gathered, avx_simd::_mm256_set1_epi32(i32::from(COVERED))),
-        counted,
-    )
+    // Low 7 bits of each lane hold the tech outcome; upper 25 bits are zeroed by `counted`.
+    (avx_simd::_mm256_and_si256(gathered, counted), cov_mask_bits)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+fn flush_acc_avx2(totals: &mut [u32; KINDS], acc: avx_simd::__m256i) {
+    if avx_simd::_mm256_testz_si256(acc, acc) == 0 {
+        let mut shifted = acc;
+        for kind in (0..KINDS).rev() {
+            shifted = avx_simd::_mm256_add_epi8(shifted, shifted);
+            totals[kind] += avx_simd::_mm256_movemask_epi8(shifted)
+                .cast_unsigned()
+                .count_ones();
+        }
+    }
 }
 
 /// Tallies the tech of taps that end a full window.
@@ -226,52 +240,43 @@ impl<'a> TapTally<'a> {
         }
     }
 
-    /// Counts the block of rows from `start` on, which has `LEAD_ROWS` before it.
-    /// Returns a bit for each row that the table does not cover.
-    pub(super) fn count(&mut self, rows: &[Row], keys: &[u32], start: usize) -> u32 {
-        let (rows, keys) = (&rows[start - LEAD_ROWS..], &keys[start - LEAD_ROWS..]);
-        if let (Some(rows), Some(keys)) = (rows.first_chunk(), keys.first_chunk()) {
-            return self.count_block(rows, keys);
+    /// Counts all rows from `LEAD_ROWS` on, calling `on_other` for each row not
+    /// covered by the table.
+    pub(super) fn count_all(
+        &mut self,
+        rows: &[Row],
+        keys: &[u32],
+        mut on_other: impl FnMut(usize),
+    ) {
+        if rows.len() <= LEAD_ROWS {
+            return;
         }
-        let mut block = ([row_new(); BLOCK_ROWS], [0; BLOCK_ROWS]);
-        block.0[..rows.len()].copy_from_slice(rows);
-        block.1[..keys.len()].copy_from_slice(keys);
-        self.count_block(&block.0, &block.1) & ((1 << (rows.len() - LEAD_ROWS)) - 1)
-    }
-
-    fn count_block(&mut self, rows: &[Row; BLOCK_ROWS], keys: &[u32; BLOCK_ROWS]) -> u32 {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
-            // SAFETY: AVX2 and POPCNT were just detected.
-            return unsafe { self.count_block_wide(rows, keys) };
+            if self.code_bits == 3 && self.table.len() >= 512 + 3 {
+                // SAFETY: AVX2+POPCNT were just detected and `self.table.len() >= 515`
+                // covers any 4-byte gather at indices `0..512`.
+                unsafe { self.count_all_avx2::<3, 512>(rows, keys, &mut on_other) };
+                return;
+            }
+            if self.code_bits == 4 && self.table.len() >= 4096 + 3 {
+                // SAFETY: AVX2+POPCNT were just detected and `self.table.len() >= 4099`
+                // covers any 4-byte gather at indices `0..4096`.
+                unsafe { self.count_all_avx2::<4, 4096>(rows, keys, &mut on_other) };
+                return;
+            }
         }
-        self.count_block_in(rows, keys)
+        self.count_all_scalar(rows, keys, &mut on_other);
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx2,popcnt")]
-    fn count_block_wide(&mut self, rows: &[Row; BLOCK_ROWS], keys: &[u32; BLOCK_ROWS]) -> u32 {
-        if self.code_bits == 3 && self.table.len() >= 512 + 3 {
-            // SAFETY: AVX2+POPCNT enabled and `self.table.len() >= 515` covers any 4-byte
-            // gather at indices `0..512`.
-            return unsafe { self.count_block_avx2::<3, 512>(rows, keys) };
-        }
-        if self.code_bits == 4 && self.table.len() >= 4096 + 3 {
-            // SAFETY: AVX2+POPCNT enabled and `self.table.len() >= 4099` covers any 4-byte
-            // gather at indices `0..4096`.
-            return unsafe { self.count_block_avx2::<4, 4096>(rows, keys) };
-        }
-        self.count_block_in(rows, keys)
-    }
-
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[target_feature(enable = "avx2,popcnt")]
-    #[inline]
-    unsafe fn count_block_avx2<const BITS: i32, const TABLE_LEN: usize>(
+    unsafe fn count_all_avx2<const BITS: i32, const TABLE_LEN: usize>(
         &mut self,
-        rows: &[Row; BLOCK_ROWS],
-        keys: &[u32; BLOCK_ROWS],
-    ) -> u32 {
+        rows: &[Row],
+        keys: &[u32],
+        on_other: &mut impl FnMut(usize),
+    ) {
         #[cfg(target_arch = "x86")]
         use std::arch::x86 as simd;
         #[cfg(target_arch = "x86_64")]
@@ -283,66 +288,160 @@ impl<'a> TapTally<'a> {
         const _: () = assert!(std::mem::offset_of!(Row, tech_mask) == 11);
         const { assert!(TABLE_LEN.is_power_of_two()) };
 
-        let scalar_row = |row: &Row, key: u32| -> (i32, i32, f32) {
-            let exp = f32::from(row.tech_mask).to_bits() >> (f32::MANTISSA_DIGITS - 1);
-            let col = (exp + 1) % MAX_COLUMNS as u32;
-            let foot = key >> (3 * col) & 0b111;
-            let heel = foot & u32::from(row.note_count == 1);
-            let code = 2 * col + foot / 2;
-            (code.cast_signed(), heel.cast_signed(), row.second)
-        };
-
-        let perm = simd::_mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let n = rows.len().min(keys.len());
         let rows_ptr = rows.as_ptr();
         let keys_ptr = keys.as_ptr();
         // `vpgatherdd` with scale 1 performs unaligned byte-offset 32-bit loads.
         #[allow(clippy::cast_ptr_alignment)]
         let table_ptr = self.table.as_ptr().cast::<i32>();
-        // SAFETY: `rows` and `keys` have length `BLOCK_ROWS == 34`, and `table_ptr` has
-        // at least `TABLE_LEN + 3` readable bytes.
-        let (c0, h0, s0) = unsafe { load_chunk_avx2(rows_ptr, keys_ptr, perm) };
-        let (c1, h1, s1) = unsafe { load_chunk_avx2(rows_ptr.add(8), keys_ptr.add(8), perm) };
-        let acc =
-            unsafe { step_chunk_avx2::<BITS, TABLE_LEN>(table_ptr, c0, h0, s0, c1, h1, s1) };
+        let perm = simd::_mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
 
-        let (c2, h2, s2) = unsafe { load_chunk_avx2(rows_ptr.add(16), keys_ptr.add(16), perm) };
-        let o1 =
-            unsafe { step_chunk_avx2::<BITS, TABLE_LEN>(table_ptr, c1, h1, s1, c2, h2, s2) };
-        let acc = simd::_mm256_or_si256(acc, simd::_mm256_slli_epi32::<8>(o1));
+        let mut base = 0usize;
+        let mut uncovered = [std::mem::MaybeUninit::<u32>::uninit(); 256];
+        let mut unc_len = 0usize;
 
-        let (c3, h3, s3) = unsafe { load_chunk_avx2(rows_ptr.add(24), keys_ptr.add(24), perm) };
-        let o2 =
-            unsafe { step_chunk_avx2::<BITS, TABLE_LEN>(table_ptr, c2, h2, s2, c3, h3, s3) };
-        let acc = simd::_mm256_or_si256(acc, simd::_mm256_slli_epi32::<16>(o2));
+        // Two-level loop keeps the hot 8-row AVX2 streaming loop completely free of
+        // function calls (avoiding Windows x64 YMM upper-half spills on every chunk).
+        while base + 16 <= n {
+            // SAFETY: `base + 16 <= n <= rows.len(), keys.len()`.
+            let (mut c0, mut h0, mut s0) =
+                unsafe { load_chunk_avx2(rows_ptr.add(base), keys_ptr.add(base), perm) };
+            let mut acc = simd::_mm256_setzero_si256();
+            let mut chunks = 0u32;
 
-        let (r32_c, r32_h, r32_s) = scalar_row(&rows[32], keys[32]);
-        let (r33_c, r33_h, r33_s) = scalar_row(&rows[33], keys[33]);
-        let c4 = simd::_mm256_setr_epi32(r32_c, r33_c, 0, 0, 0, 0, 0, 0);
-        let h4 = simd::_mm256_setr_epi32(r32_h, r33_h, 0, 0, 0, 0, 0, 0);
-        let s4 = simd::_mm256_setr_ps(r32_s, r33_s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        let o3 =
-            unsafe { step_chunk_avx2::<BITS, TABLE_LEN>(table_ptr, c3, h3, s3, c4, h4, s4) };
-        let acc = simd::_mm256_or_si256(acc, simd::_mm256_slli_epi32::<24>(o3));
+            while base + 16 <= n {
+                // SAFETY: `base + 16 <= n` guarantees `base + 8..base + 16` is in bounds.
+                let (c1, h1, s1) = unsafe {
+                    load_chunk_avx2(rows_ptr.add(base + 8), keys_ptr.add(base + 8), perm)
+                };
+                // SAFETY: caller guarantees `table_ptr` has `TABLE_LEN + 3` readable bytes.
+                let (tech_bits, cov_mask) = unsafe {
+                    step_chunk_avx2::<BITS, TABLE_LEN>(table_ptr, c0, h0, s0, c1, h1, s1)
+                };
+                let mut others = (!cov_mask) & 0xff;
+                if others != 0 {
+                    while others != 0 {
+                        debug_assert!(unc_len < uncovered.len());
+                        // SAFETY: loop breaks when `unc_len >= 248` and each 8-row chunk
+                        // appends at most 8 indices (`247 + 8 = 255 < 256`).
+                        unsafe {
+                            uncovered
+                                .get_unchecked_mut(unc_len)
+                                .write((base + LEAD_ROWS + others.trailing_zeros() as usize) as u32);
+                        }
+                        unc_len += 1;
+                        others &= others - 1;
+                    }
+                }
+                acc = simd::_mm256_or_si256(simd::_mm256_slli_epi32::<8>(acc), tech_bits);
+                chunks += 1;
+                if chunks == 4 {
+                    flush_acc_avx2(&mut self.totals, acc);
+                    acc = simd::_mm256_setzero_si256();
+                    chunks = 0;
+                }
+                (c0, h0, s0) = (c1, h1, s1);
+                base += 8;
+                if unc_len >= 248 {
+                    break;
+                }
+            }
 
-        // Transpose 4x8 packed outcome bytes in `acc` into 32 consecutive bytes.
-        let transpose = simd::_mm256_setr_epi8(
-            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
-            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
-        );
-        let outcomes =
-            simd::_mm256_permutevar8x32_epi32(simd::_mm256_shuffle_epi8(acc, transpose), perm);
-
-        let not_covered = !simd::_mm256_movemask_epi8(outcomes).cast_unsigned();
-        let tech_bits = simd::_mm256_and_si256(outcomes, simd::_mm256_set1_epi8(0x7f));
-        if simd::_mm256_testz_si256(tech_bits, tech_bits) == 0 {
-            let mut shifted = tech_bits;
-            for kind in (0..KINDS).rev() {
-                shifted = simd::_mm256_add_epi8(shifted, shifted);
-                self.totals[kind] +=
-                    simd::_mm256_movemask_epi8(shifted).cast_unsigned().count_ones();
+            if chunks != 0 {
+                flush_acc_avx2(&mut self.totals, acc);
+            }
+            if unc_len != 0 {
+                for slot in &uncovered[..unc_len] {
+                    // SAFETY: the inner loop initialized `uncovered[..unc_len]`.
+                    on_other(unsafe { slot.assume_init() } as usize);
+                }
+                unc_len = 0;
             }
         }
-        not_covered
+
+        self.count_tail_scalar(rows, keys, base + LEAD_ROWS, on_other);
+    }
+
+    fn count_all_scalar(
+        &mut self,
+        rows: &[Row],
+        keys: &[u32],
+        on_other: &mut impl FnMut(usize),
+    ) {
+        let mut start = LEAD_ROWS;
+        while start + TALLY_ROWS <= rows.len() {
+            let block_rows = <&[Row; BLOCK_ROWS]>::try_from(
+                &rows[start - LEAD_ROWS..start + TALLY_ROWS],
+            )
+            .expect("full block slice matches BLOCK_ROWS");
+            let block_keys = <&[u32; BLOCK_ROWS]>::try_from(
+                &keys[start - LEAD_ROWS..start + TALLY_ROWS],
+            )
+            .expect("full block slice matches BLOCK_ROWS");
+            let mut others = self.count_block_in(block_rows, block_keys);
+            while others != 0 {
+                on_other(start + others.trailing_zeros() as usize);
+                others &= others - 1;
+            }
+            start += TALLY_ROWS;
+        }
+        self.count_tail_scalar(rows, keys, start, on_other);
+    }
+
+    fn count_tail_scalar(
+        &mut self,
+        rows: &[Row],
+        keys: &[u32],
+        start: usize,
+        on_other: &mut impl FnMut(usize),
+    ) {
+        if start >= rows.len() {
+            return;
+        }
+        let decode = |row: &Row, key: u32| -> (u32, u32) {
+            let exponent = f32::from(row.tech_mask).to_bits() >> (f32::MANTISSA_DIGITS - 1);
+            let column = (exponent + 1) % MAX_COLUMNS as u32;
+            let foot = key >> (3 * column) & 0b111;
+            let heel = foot & u32::from(row.note_count == 1);
+            let code = 2 * column + foot / 2;
+            (code, heel)
+        };
+        let (mut c0, mut h0) = decode(&rows[start - 2], keys[start - 2]);
+        let (mut c1, mut h1) = decode(&rows[start - 1], keys[start - 1]);
+        let mask = (1usize << (WINDOW * self.code_bits as usize)) - 1;
+        let table = self.table;
+        for i in start..rows.len() {
+            let (c2, h2) = decode(&rows[i], keys[i]);
+            if (h0 & h1 & h2 & 1) == 0 {
+                on_other(i);
+            } else {
+                let window = (((c0 << self.code_bits) | c1) << self.code_bits) | c2;
+                let entry = table[window as usize & mask];
+                if entry != 0 {
+                    let elapsed = rows[i].second - rows[i - 1].second;
+                    let allowed = CROSSOVERS
+                        | if elapsed < FOOTSWITCH_CUTOFF {
+                            SWITCHES
+                        } else {
+                            0
+                        }
+                        | if elapsed < DOUBLESTEP_CUTOFF {
+                            DOUBLESTEPS
+                        } else {
+                            0
+                        }
+                        | if elapsed < JACK_CUTOFF { JACKS } else { 0 };
+                    let bits = entry & allowed;
+                    if bits != 0 {
+                        for (kind, total) in self.totals.iter_mut().enumerate() {
+                            *total += u32::from((bits >> kind) & 1);
+                        }
+                    }
+                }
+            }
+            (c0, h0) = (c1, h1);
+            (c1, h1) = (c2, h2);
+        }
     }
 
     // Scalar/baseline fallback for targets without AVX2.

@@ -42,6 +42,21 @@ pub(super) trait Lanes: Copy {
     /// Four quotients, in both halves.
     fn quotients(dividends: &[f32; 4], divisor: f32) -> Self;
 
+    /// Broadcasts lane `lane % 4` of each 128-bit half across that half.
+    #[inline(always)]
+    fn splat_lane(self, lane: usize) -> Self {
+        let words = self.store();
+        let lo = words[lane % 4];
+        let hi = words[4 + lane % 4];
+        Self::load(&[lo, lo, lo, lo, hi, hi, hi, hi])
+    }
+
+    /// Broadcasts lane `lane % 8` across all eight lanes.
+    #[inline(always)]
+    fn splat_lane8(self, lane: usize) -> Self {
+        Self::splat(self.store()[lane % LANES])
+    }
+
     /// Words of a table by the lowest two bits of each lane.
     fn pick(self, table: &[u32; 4]) -> Self;
     /// Double words of these lanes above those of others.
@@ -865,6 +880,22 @@ mod avx2 {
             Self(unsafe {
                 let quotients = _mm_div_ps(_mm_loadu_ps(dividends.as_ptr()), _mm_set1_ps(divisor));
                 _mm256_broadcastsi128_si256(_mm_castps_si128(quotients))
+            })
+        }
+
+        #[inline(always)]
+        fn splat_lane(self, lane: usize) -> Self {
+            Self(unsafe {
+                let idx = _mm256_set1_epi32((lane % 4) as i32);
+                _mm256_castps_si256(_mm256_permutevar_ps(self.costs(), idx))
+            })
+        }
+
+        #[inline(always)]
+        fn splat_lane8(self, lane: usize) -> Self {
+            Self(unsafe {
+                let idx = _mm256_set1_epi32((lane % LANES) as i32);
+                _mm256_permutevar8x32_epi32(self.0, idx)
             })
         }
 

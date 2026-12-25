@@ -17,7 +17,8 @@
 //
 // The table lives in its layout's process-lifetime cache: under 9 KiB, built once,
 // immutable, and read without locks.
-use super::lanes::{self, LANES, Lanes, Words};
+use super::lanes;
+use super::lanes::{LANES, Lanes, Words};
 use super::tap_run::{FOOTSWITCH_COSTS_FROM, charge_lanes};
 use super::{
     DOUBLESTEP_WEIGHT, FOOT_MASKS, INVALID_COLUMN, LayerLink, MAX_COLUMNS, NUM_FEET, Row,
@@ -162,10 +163,20 @@ static ON: On = {
 };
 
 #[inline(always)]
-pub(super) const fn is_plain_tap(row: &Row) -> bool {
-    row.note_mask.is_power_of_two()
-        && row.note_count < 2
-        && row.hold_mask | row.mine_mask | row.fake_mine_mask == 0
+pub(super) fn is_plain_tap(row: &Row) -> bool {
+    const _: () = assert!(size_of::<Row>() == 16);
+    const _: () = assert!(std::mem::offset_of!(Row, note_count) == 8);
+    const _: () = assert!(std::mem::offset_of!(Row, note_mask) == 9);
+    const _: () = assert!(std::mem::offset_of!(Row, hold_mask) == 10);
+    const _: () = assert!(std::mem::offset_of!(Row, mine_mask) == 12);
+    const _: () = assert!(std::mem::offset_of!(Row, fake_mine_mask) == 14);
+    // Require `note_count < 2` (bits 1..8 zero) and `hold_mask | mine_mask | fake_mine_mask == 0`.
+    const FORBIDDEN: u64 = 0x00ff_00ff_00ff_00fe;
+    // SAFETY: `Row` is 16 bytes `#[repr(C)]` and `note_count` sits at offset 8, so
+    // reading 8 bytes from `&row.note_count` stays strictly within `row`.
+    let meta = unsafe { std::ptr::from_ref(&row.note_count).cast::<u64>().read_unaligned() };
+    let note_mask = (meta >> 8) as u8;
+    (meta & FORBIDDEN == 0) && note_mask.is_power_of_two()
 }
 
 /// Whether movement over this time has a finite, nonnegative cost.
@@ -311,39 +322,48 @@ fn solve_tap<V: Lanes>(
     elapsed: f32,
 ) -> (Layer<V>, u32) {
     let Move { cross, same } = &table.moves[last][col];
-    let mut cross = [V::load(&cross[0]), V::load(&cross[1])];
-    let mut same = [V::load(&same[0]), V::load(&same[1])];
     let (on_last, on_col) = (V::load(&ON.0[last]), V::load(&ON.0[col]));
     let repeats = last == col;
-    if is_within(elapsed, FOOTSWITCH_COSTS_FROM, SLOW_FOOTSWITCH_IGNORE) {
-        let footswitch = tap_footswitch_cost(elapsed);
-        let (switches, on) = if repeats {
-            (&mut cross, V::splat(ALL))
-        } else {
-            (&mut same, on_col)
-        };
-        *switches = [
-            charge_lanes(switches[0], footswitch, side, on),
-            charge_lanes(switches[1], footswitch, side, on),
-        ];
-    }
     let reach = &table.reach[col];
-    let same_step = V::splat_cost(if repeats {
-        tap_jack_cost(elapsed)
-    } else {
-        f32::from_bits(reach[last]) / elapsed
-    });
+    let quot = V::load(reach).div(V::splat_cost(elapsed));
     // Coming from nowhere costs nothing.
-    let cross_step = V::load(reach).div(V::splat_cost(elapsed)).without(on_last);
+    let cross_step = quot.without(on_last);
+    let same_step = if repeats {
+        V::splat_cost(tap_jack_cost(elapsed))
+    } else {
+        quot.splat_lane8(last)
+    };
+
+    let (cross_fixed, same_fixed) =
+        if is_within(elapsed, FOOTSWITCH_COSTS_FROM, SLOW_FOOTSWITCH_IGNORE) {
+            let footswitch = tap_footswitch_cost(elapsed);
+            let mut cf = [V::load(&cross[0]), V::load(&cross[1])];
+            let mut sf = [V::load(&same[0]), V::load(&same[1])];
+            let (switches, on) = if repeats {
+                (&mut cf, V::splat(ALL))
+            } else {
+                (&mut sf, on_col)
+            };
+            *switches = [
+                charge_lanes(switches[0], footswitch, side, on),
+                charge_lanes(switches[1], footswitch, side, on),
+            ];
+            (cf, sf)
+        } else {
+            (
+                [V::load(&cross[0]), V::load(&cross[1])],
+                [V::load(&same[0]), V::load(&same[1])],
+            )
+        };
 
     let Layer { costs, tags } = layer;
     let cross = [
-        costs[0].add(cross[0].add(cross_step)),
-        costs[1].add(cross[1].add(cross_step)),
+        costs[0].add(cross_fixed[0].add(cross_step)),
+        costs[1].add(cross_fixed[1].add(cross_step)),
     ];
     let same = [
-        costs[0].add(same[0].add(same_step)),
-        costs[1].add(same[1].add(same_step)),
+        costs[0].add(same_fixed[0].add(same_step)),
+        costs[1].add(same_fixed[1].add(same_step)),
     ];
     let on = (on_last, on_col);
     let left = merge_edges(0, (same[0], tags[0]), (cross[1], tags[1]), on, repeats);
@@ -438,20 +458,19 @@ fn solve_taps_in<V: Lanes>(
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-fn solve_taps_wide(
+#[inline(never)]
+pub(super) fn solve_taps_wide(
     g: &mut StepParityGenerator,
-    table: &DoubleTaps,
     start: usize,
     prev_start: usize,
 ) -> Option<(usize, usize)> {
-    solve_taps_in::<lanes::Wide>(g, table, start, prev_start)
+    solve_taps_with::<lanes::Wide>(g, start, prev_start)
 }
 
 /// Solves consecutive plain taps from row `start` on if they continue a plain tap
-/// solved into the layer at `prev_start`. Returns the first unsolved row and the
-/// start of the last layer. The words of these rows are in the single arena, which
-/// must have one for each row of the chart.
-pub(super) fn solve_taps(
+/// solved into the layer at `prev_start`, using lane vector `V`.
+#[inline(always)]
+pub(super) fn solve_taps_with<V: Lanes>(
     g: &mut StepParityGenerator,
     start: usize,
     prev_start: usize,
@@ -461,12 +480,25 @@ pub(super) fn solve_taps(
     if !is_plain_tap(last) || !continues_run(&g.rows[start], last) {
         return None;
     }
+    solve_taps_in::<V>(g, table, start, prev_start)
+}
+
+/// Solves consecutive plain taps from row `start` on if they continue a plain tap
+/// solved into the layer at `prev_start`. Returns the first unsolved row and the
+/// start of the last layer. The words of these rows are in the single arena, which
+/// must have one for each row of the chart.
+#[cfg(test)]
+pub(super) fn solve_taps(
+    g: &mut StepParityGenerator,
+    start: usize,
+    prev_start: usize,
+) -> Option<(usize, usize)> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 was just detected.
-        return unsafe { solve_taps_wide(g, table, start, prev_start) };
+        return unsafe { solve_taps_wide(g, start, prev_start) };
     }
-    solve_taps_in::<lanes::Baseline>(g, table, start, prev_start)
+    solve_taps_with::<lanes::Baseline>(g, start, prev_start)
 }
 
 /// Follows the solved path back from the written-out node `cur` for row `end - 1`,

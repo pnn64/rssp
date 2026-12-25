@@ -480,7 +480,8 @@ const PATTERN_OUTPUT_COUNT: usize = 167;
 const PATTERN_GOTO_LEN: usize = 256 * AC_ALPHA;
 
 struct PatternDfa {
-    goto: [u8; PATTERN_GOTO_LEN],
+    // Pre-shifted by 4 (`state << 4`) so each transition skips `shl 4` on the critical path.
+    goto_x16: [u16; PATTERN_GOTO_LEN],
     output_ranges: [u16; PATTERN_STATE_COUNT],
     flat_outputs: [u8; PATTERN_OUTPUT_COUNT],
     // The state that each output belongs to.
@@ -632,18 +633,30 @@ const fn build_pattern_dfa(patterns: &[PatternDef]) -> PatternDfa {
     assert!(state_count == PATTERN_STATE_COUNT);
     assert!(flat_len == PATTERN_OUTPUT_COUNT);
     assert!(output_ranges[0] == 0);
+    let mut out_idx = 0usize;
+    while out_idx < PATTERN_OUTPUT_COUNT {
+        assert!((flat_outputs[out_idx] as usize) < PATTERN_COUNT);
+        out_idx += 1;
+    }
     let mut s = 0usize;
     while s < PATTERN_STATE_COUNT {
-        assert!(goto[s * AC_ALPHA] == 0);
+        let mut sym = 0usize;
+        while sym < AC_ALPHA {
+            if MASK_TO_ARROW[sym] == ARROW_NONE {
+                assert!(goto[s * AC_ALPHA + sym] == 0);
+            }
+            sym += 1;
+        }
         s += 1;
     }
-    let mut pad = PATTERN_STATE_COUNT * AC_ALPHA;
-    while pad < PATTERN_GOTO_LEN {
-        goto[pad] = 0;
-        pad += 1;
+    let mut goto_x16 = [0u16; PATTERN_GOTO_LEN];
+    let mut i = 0usize;
+    while i < PATTERN_STATE_COUNT * AC_ALPHA {
+        goto_x16[i] = (goto[i] as u16) << 4;
+        i += 1;
     }
     PatternDfa {
-        goto,
+        goto_x16,
         output_ranges,
         flat_outputs,
         output_states: pattern_output_states(&output_ranges),
@@ -688,11 +701,11 @@ static PATTERN_DFA: PatternDfa = build_pattern_dfa(ALL_PATTERN_VALUES);
 #[inline]
 fn pattern_search_array(text: &[u8]) -> PatternCounts {
     let mut counts = [0u32; PATTERN_COUNT];
-    let mut state = 0u8;
+    let mut state_x16 = 0u16;
     for &byte in text {
-        let symbol = (byte & 0x0f) as usize;
-        state = PATTERN_DFA.goto[state as usize * AC_ALPHA + symbol];
-        for &id in pattern_output_slice(state) {
+        let symbol = u16::from(byte & 0x0f);
+        state_x16 = PATTERN_DFA.goto_x16[usize::from(state_x16 | symbol)];
+        for &id in pattern_output_slice((state_x16 >> 4) as u8) {
             counts[id as usize] += 1;
         }
     }
@@ -894,32 +907,38 @@ fn finalize_pattern_counts(visits: &[u32; 256]) -> PatternCounts {
     let mut detected_patterns = [0u32; PATTERN_COUNT];
     let outputs = PATTERN_DFA.output_states.iter();
     for (&state, &id) in outputs.zip(&PATTERN_DFA.flat_outputs) {
-        detected_patterns[usize::from(id)] += visits[usize::from(state)];
+        // SAFETY: `build_pattern_dfa` statically asserts every `id < PATTERN_COUNT`.
+        unsafe {
+            *detected_patterns.get_unchecked_mut(usize::from(id)) += visits[usize::from(state)];
+        }
     }
     detected_patterns
 }
 
-fn analyze_default_patterns_from_rows(
+#[inline(always)]
+fn analyze_default_patterns_in(
     rows: &[[u8; 4]],
     mono_threshold: usize,
+    mut chunk_masks: impl FnMut(&[[u8; 4]; MASK_ROWS]) -> u64,
+    mut count_lanes: impl FnMut(u64) -> [u32; 4],
 ) -> PatternAnalysis {
-    let mut state = 0u8;
+    let mut state_x16 = 0u16;
     // Room for every `u8`. Matches are added up from these once all rows are read.
     let mut visits = [0u32; 256];
     let mut anchors = [0u32; 4];
     let mut last_masks = 0u64;
     let mut facing = FacingCounter::new(mono_threshold, rows.len());
-    let goto = &PATTERN_DFA.goto;
+    let goto = &PATTERN_DFA.goto_x16;
 
     let (chunks, tail) = rows.as_chunks::<MASK_ROWS>();
     for chunk in chunks {
-        let masks = note_masks(chunk);
+        let masks = chunk_masks(chunk);
         // Lanes with notes in every other row, by the last of three.
         let anchored = masks & (masks << 8 | last_masks >> 56) & (masks << 16 | last_masks >> 48);
         last_masks = masks;
         if anchored != 0 {
-            for (rows, new) in anchors.iter_mut().zip(rows_by_lane(anchored)) {
-                *rows += new;
+            for (acc, new) in anchors.iter_mut().zip(count_lanes(anchored)) {
+                *acc += new;
             }
         }
 
@@ -927,8 +946,10 @@ fn analyze_default_patterns_from_rows(
         for _ in 0..MASK_ROWS {
             let mask = (left & 0x0f) as u8;
             left >>= 4;
-            state = goto[usize::from(state) * AC_ALPHA + usize::from(mask)];
-            visits[usize::from(state)] += 1;
+            // SAFETY: `state_x16` is always `s << 4` with `s < PATTERN_STATE_COUNT < 256`
+            // and `mask < 16`, so `state_x16 | mask < PATTERN_GOTO_LEN = 4096`.
+            state_x16 = unsafe { *goto.get_unchecked(usize::from(state_x16 | u16::from(mask))) };
+            visits[usize::from(state_x16 >> 4)] += 1;
             facing.push(mask);
         }
     }
@@ -937,16 +958,17 @@ fn analyze_default_patterns_from_rows(
         let masks = note_masks(tail);
         let anchored = masks & (masks << 8 | last_masks >> 56) & (masks << 16 | last_masks >> 48);
         if anchored != 0 {
-            for (rows, new) in anchors.iter_mut().zip(rows_by_lane(anchored)) {
-                *rows += new;
+            for (acc, new) in anchors.iter_mut().zip(count_lanes(anchored)) {
+                *acc += new;
             }
         }
         let mut left = masks;
         for _ in 0..tail.len() {
             let mask = (left & 0x0f) as u8;
             left >>= 4;
-            state = goto[usize::from(state) * AC_ALPHA + usize::from(mask)];
-            visits[usize::from(state)] += 1;
+            // SAFETY: as above.
+            state_x16 = unsafe { *goto.get_unchecked(usize::from(state_x16 | u16::from(mask))) };
+            visits[usize::from(state_x16 >> 4)] += 1;
             facing.push(mask);
         }
     }
@@ -959,6 +981,33 @@ fn analyze_default_patterns_from_rows(
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline(never)]
+unsafe fn analyze_default_patterns_avx2(
+    rows: &[[u8; 4]],
+    mono_threshold: usize,
+) -> PatternAnalysis {
+    analyze_default_patterns_in(
+        rows,
+        mono_threshold,
+        |chunk| unsafe { crate::row_masks::note_masks_avx2(chunk) },
+        |masks| unsafe { crate::row_masks::rows_by_lane_popcnt(masks) },
+    )
+}
+
+fn analyze_default_patterns_from_rows(
+    rows: &[[u8; 4]],
+    mono_threshold: usize,
+) -> PatternAnalysis {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
+        // SAFETY: AVX2 and POPCNT were just detected.
+        return unsafe { analyze_default_patterns_avx2(rows, mono_threshold) };
+    }
+    analyze_default_patterns_in(rows, mono_threshold, |chunk| note_masks(chunk), rows_by_lane)
+}
+
 #[inline(never)]
 fn analyze_all_patterns_from_rows(
     rows: &[[u8; 4]],
@@ -966,7 +1015,7 @@ fn analyze_all_patterns_from_rows(
     compiled: &CompiledCustomPatterns,
     custom_counts: &mut [u32],
 ) -> PatternAnalysis {
-    let mut state = 0u8;
+    let mut state_x16 = 0u16;
     let mut visits = [0u32; 256];
     let mut custom_state = 0u32;
     let mut anchors = [0u32; 4];
@@ -987,8 +1036,13 @@ fn analyze_all_patterns_from_rows(
         for _ in rows {
             let mask = (left & 0x0f) as u8;
             left >>= 4;
-            state = PATTERN_DFA.goto[usize::from(state) * AC_ALPHA + usize::from(mask)];
-            visits[usize::from(state)] += 1;
+            // SAFETY: `state_x16 | mask < PATTERN_GOTO_LEN`.
+            state_x16 = unsafe {
+                *PATTERN_DFA
+                    .goto_x16
+                    .get_unchecked(usize::from(state_x16 | u16::from(mask)))
+            };
+            visits[usize::from(state_x16 >> 4)] += 1;
             facing.push(mask);
         }
 
@@ -1097,10 +1151,13 @@ impl FacingCounter {
         }
     }
 
-    /// Adds a row by its four-lane note mask.
+    /// Adds a row by its four-lane note mask (`mask < 16`).
     #[inline(always)]
     fn push(&mut self, mask: u8) {
-        let step = &FACING_STEPS[usize::from(self.state | u16::from(mask)) % FACING_STEPS.len()];
+        debug_assert!(usize::from(self.state) < 16 * FACING_STATES && mask < 16);
+        // SAFETY: `self.state` comes only from `FacingStep::next` (`< 45 * 16`, low 4 bits 0)
+        // and `mask < 16`, so `self.state | mask < 16 * FACING_STATES < FACING_STEPS.len()`.
+        let step = unsafe { FACING_STEPS.get_unchecked(usize::from(self.state | u16::from(mask))) };
         self.finish_run(step.finishes);
         self.run_len = if step.restarts { 1 } else { self.run_len + 1 };
         self.state = step.next;
@@ -1114,7 +1171,9 @@ impl FacingCounter {
         } else {
             0
         };
-        let finished = &mut self.finished[usize::from(facing) % 4];
+        debug_assert!(usize::from(facing) < self.finished.len());
+        // SAFETY: `facing` is always `FACE_WAIT` (0), `FACE_LEFT` (1), or `FACE_RIGHT` (2).
+        let finished = unsafe { self.finished.get_unchecked_mut(usize::from(facing)) };
         *finished = finished.wrapping_add(counted);
     }
 
@@ -1146,7 +1205,11 @@ static FACING_STEPS: [FacingStep; 16 * FACING_ROWS] = {
     let mut steps = [facing_step(0, 0); 16 * FACING_ROWS];
     let mut index = 0;
     while index < 16 * FACING_STATES {
-        steps[index] = facing_step((index / 16) as u8, (index % 16) as u8);
+        let step = facing_step((index / 16) as u8, (index % 16) as u8);
+        assert!((step.next as usize) < 16 * FACING_STATES);
+        assert!(step.next.trailing_zeros() >= 4);
+        assert!(step.finishes <= FACE_RIGHT);
+        steps[index] = step;
         index += 1;
     }
     steps

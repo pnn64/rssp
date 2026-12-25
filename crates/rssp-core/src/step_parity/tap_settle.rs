@@ -18,8 +18,11 @@
 // immutable once built. Creating parity scratch warms it without allocating. It has a
 // fixed size of 8 KiB with every pair of columns present, so lookups never miss, evict,
 // or allocate, and every row does the same bounded amount of work.
-use super::lanes::{self, LANES, Lanes, Words};
-use super::tap_list::{continues_run, solvable_gap};
+use super::lanes;
+use super::lanes::{LANES, Lanes, Words};
+use super::tap_list::continues_run;
+#[cfg(test)]
+use super::tap_list::solvable_gap;
 use super::tap_row::{TAP_SLOTS, TapLayer, TapStates};
 use super::tap_run::{self, FOOTSWITCH_COSTS_FROM, ON, RUN_EXIT, TapMove, TapTable};
 use super::{
@@ -267,8 +270,7 @@ fn settle_tap<V: Lanes>(
     let tags = layer.tags;
     let (all, absent) = (V::splat(ALL), V::splat_cost(f32::INFINITY));
     let (on_last, on_col) = (V::load(&ON.0[last]), V::load(&ON.0[col]));
-    let same_step = V::splat_cost(tap.same_step(elapsed));
-    let cross_step = V::quotients(&tap.reach, elapsed);
+    let (cross_step, same_step) = tap.steps(last, on_last, elapsed);
 
     let (mut cross, mut same);
     if is_within(elapsed, FOOTSWITCH_COSTS_FROM, SLOW_FOOTSWITCH_IGNORE) {
@@ -435,7 +437,7 @@ pub(super) struct Settled {
 }
 
 #[inline(always)]
-fn settle<V: Lanes>(
+pub(super) fn settle_in<V: Lanes>(
     g: &mut StepParityGenerator,
     runs: &TapTable,
     table: &SettleTable,
@@ -512,18 +514,31 @@ fn settle<V: Lanes>(
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-fn settle_wide(
+#[inline(never)]
+pub(super) fn settle_wide(
     g: &mut StepParityGenerator,
     runs: &TapTable,
     table: &SettleTable,
     entry: &TapLayer,
     at: (usize, usize),
 ) -> Settled {
-    settle::<lanes::Wide>(g, runs, table, entry, at)
+    settle_in::<lanes::Wide>(g, runs, table, entry, at)
+}
+
+#[inline(never)]
+pub(super) fn settle_baseline(
+    g: &mut StepParityGenerator,
+    runs: &TapTable,
+    table: &SettleTable,
+    entry: &TapLayer,
+    at: (usize, usize),
+) -> Settled {
+    settle_in::<lanes::Baseline>(g, runs, table, entry, at)
 }
 
 /// Solves plain taps from a row on that follow a tap solved into the layer `entry`, up to
 /// where a run begins. Takes the column of that tap and the row, which must continue it.
+#[cfg(test)]
 pub(super) fn settle_taps(
     g: &mut StepParityGenerator,
     runs: &TapTable,
@@ -537,7 +552,7 @@ pub(super) fn settle_taps(
         // SAFETY: AVX2 was just detected.
         return unsafe { settle_wide(g, runs, table, entry, at) };
     }
-    settle::<lanes::Baseline>(g, runs, table, entry, at)
+    settle_baseline(g, runs, table, entry, at)
 }
 
 /// Follows the solved path back from the written-out node `cur` for row `end - 1`,
@@ -681,8 +696,8 @@ mod tests {
                 (settled.solved, settled.shape, costs, g.single_nodes)
             };
             let detected = run(settle_taps);
-            assert_eq!(run(settle::<lanes::Baseline>), detected, "seed {seed}");
-            assert_eq!(run(settle::<lanes::Arrays>), detected, "seed {seed}");
+            assert_eq!(run(settle_in::<lanes::Baseline>), detected, "seed {seed}");
+            assert_eq!(run(settle_in::<lanes::Arrays>), detected, "seed {seed}");
         }
     }
 

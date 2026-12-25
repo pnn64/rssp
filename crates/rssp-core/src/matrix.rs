@@ -46,8 +46,6 @@ const MIN_BPM_KEY: i32 = 80;
 const MAX_BPM_KEY: i32 = 500;
 const BPM_KEY_STEP: i32 = 10;
 const HASH_AGGREGATION_MIN_SEGMENTS: usize = 32;
-// Caps speculative profile reservation at one 4 KiB page of 16-byte inputs.
-const MAX_PROFILE_RESERVE: usize = 256;
 const MAX_MATRIX_MEASURES: usize = 512;
 const MEASURE_LOOKUP_LEN: usize = MAX_MATRIX_MEASURES + 1;
 const NO_RANGE_END: u8 = u8::MAX;
@@ -1137,16 +1135,7 @@ pub fn compute_matrix_profile(
         return box_bounded_profile(inputs, len);
     }
 
-    let mut profile = Vec::with_capacity(matrix_profile_capacity(measure_densities, bpm_map));
-    hashed_matrix_inputs(measure_densities, bpm_map, &mut |input| profile.push(input));
-    box_matrix_profile(profile)
-}
-
-fn matrix_profile_capacity(measure_densities: &[usize], bpm_map: &[(f64, f64)]) -> usize {
-    measure_densities
-        .len()
-        .min(bpm_map.len().saturating_mul(4))
-        .min(MAX_PROFILE_RESERVE)
+    hashed_matrix_profile(measure_densities, bpm_map)
 }
 
 fn box_bounded_profile<const N: usize>(
@@ -1221,11 +1210,7 @@ fn for_each_matrix_input(
     }
 }
 
-fn hashed_matrix_inputs(
-    measure_densities: &[usize],
-    bpm_map: &[(f64, f64)],
-    emit: &mut impl FnMut(MatrixRatingInput),
-) {
+fn collect_hashed_bpm_counts(measure_densities: &[usize], bpm_map: &[(f64, f64)]) -> BpmCountsMap {
     let mut bpm_counts =
         BpmCountsMap::with_capacity_and_hasher(bpm_map.len(), BuildHasherDefault::default());
 
@@ -1252,10 +1237,46 @@ fn hashed_matrix_inputs(
         }
     }
     merge_matrix_counts(&mut bpm_counts, counted_bpm, counts);
+    bpm_counts
+}
 
+fn hashed_matrix_inputs(
+    measure_densities: &[usize],
+    bpm_map: &[(f64, f64)],
+    emit: &mut impl FnMut(MatrixRatingInput),
+) {
+    let bpm_counts = collect_hashed_bpm_counts(measure_densities, bpm_map);
     for (bpm_bits, counts) in bpm_counts {
         emit_matrix_counts(bpm_bits, counts, emit);
     }
+}
+
+fn hashed_matrix_profile(measure_densities: &[usize], bpm_map: &[(f64, f64)]) -> MatrixProfile {
+    const STACK_PROFILE_CAP: usize = 32;
+    let bpm_counts = collect_hashed_bpm_counts(measure_densities, bpm_map);
+    let exact_count: usize = bpm_counts
+        .values()
+        .map(|counts| counts.iter().filter(|&&c| c != 0).count())
+        .sum();
+    if exact_count == 0 {
+        return MatrixProfile::default();
+    }
+    if exact_count <= STACK_PROFILE_CAP {
+        let mut inputs = [EMPTY_MATRIX_INPUT; STACK_PROFILE_CAP];
+        let mut len = 0usize;
+        for (bpm_bits, counts) in bpm_counts {
+            emit_matrix_counts(bpm_bits, counts, &mut |input| {
+                inputs[len] = input;
+                len += 1;
+            });
+        }
+        return box_bounded_profile(inputs, len);
+    }
+    let mut profile = Vec::with_capacity(exact_count);
+    for (bpm_bits, counts) in bpm_counts {
+        emit_matrix_counts(bpm_bits, counts, &mut |input| profile.push(input));
+    }
+    box_matrix_profile(profile)
 }
 
 // Hash once per active BPM run instead of once per stream measure. Empty or

@@ -83,13 +83,26 @@ pub(crate) fn parse_beat_or_row(raw: &str) -> Option<f64> {
     })
 }
 
+#[inline]
+fn bpm_norm_capacity(param: &str) -> usize {
+    // Normal `"0.000=120.000"` entries are at least 13 bytes each; only short
+    // integer/few-decimal maps (e.g. `"0=120,4=140"`) expand on normalization.
+    if param.len() < 128 && param.as_bytes().contains(&b'=') {
+        let entries = crate::stats::count_byte(param.as_bytes(), b',') + 1;
+        let est = entries.saturating_mul(16);
+        if param.len() < entries.saturating_mul(13) {
+            return est;
+        }
+    }
+    param.len()
+}
+
 #[must_use]
 pub fn normalize_float_digits(param: &str) -> String {
     if param.is_empty() {
         return String::new();
     }
-    let must_grow = param.len() < 11 && param.contains('=');
-    let mut out = String::with_capacity(if must_grow { 16 } else { param.len() });
+    let mut out = String::with_capacity(bpm_norm_capacity(param));
     for entry in param.split(',') {
         let t = entry.trim();
         if t.is_empty() {
@@ -165,10 +178,7 @@ pub fn clean_norm_map_cow(param: &str) -> (Cow<'_, str>, String) {
     if param.is_empty() {
         return (Cow::Borrowed(param), String::new());
     }
-    // Zeros are filled in up to at least "0.000=0.000", so shorter ones would have to grow.
-    let must_grow = param.len() < 11 && param.contains('=');
-    let capacity = if must_grow { 16 } else { param.len() };
-    let mut normalized = String::with_capacity(capacity);
+    let mut normalized = String::with_capacity(bpm_norm_capacity(param));
     let mut entries = param.split(',');
     while let Some(entry) = entries.next() {
         if !entry.is_empty() && entry_is_trimmed(entry) {
@@ -476,12 +486,13 @@ fn push_display_bpm(out: &mut String, value: f64, rate: f64) {
     }
 }
 
-pub fn resolve_display_bpm(
+#[must_use]
+pub fn resolve_display_bpm_bounds(
     chart_tag: Option<&str>,
     actual_min: f64,
     actual_max: f64,
     rate: f64,
-) -> (f64, f64, String) {
+) -> (f64, f64) {
     let (mut min, mut max) = chart_tag
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -491,7 +502,17 @@ pub fn resolve_display_bpm(
         min = actual_min;
         max = actual_max;
     }
-    let (smin, smax) = (min * rate, max * rate);
+    (min * rate, max * rate)
+}
+
+#[must_use]
+pub fn resolve_display_bpm(
+    chart_tag: Option<&str>,
+    actual_min: f64,
+    actual_max: f64,
+    rate: f64,
+) -> (f64, f64, String) {
+    let (smin, smax) = resolve_display_bpm_bounds(chart_tag, actual_min, actual_max, rate);
     let mut display = String::with_capacity(16);
     push_display_bpm(&mut display, smin, rate);
     if smin != smax {

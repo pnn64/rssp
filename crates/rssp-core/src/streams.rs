@@ -252,7 +252,7 @@ fn compute_stream_counts_and_tokens(measures: &[usize], tokens: &mut Vec<Token>)
     else {
         return counts;
     };
-    tokens.reserve(scratch_cap(measures.len() - first));
+    tokens.reserve(scratch_cap(measures.len()));
     let (mut seen_stream, mut leading_breaks, mut pending_breaks) = (false, first, 0usize);
     let (mut token_category, mut token_len) = (RunDensity::Break, 0usize);
 

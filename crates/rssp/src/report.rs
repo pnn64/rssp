@@ -1,13 +1,14 @@
 use rssp_core::scan::find_any;
-use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::bpm::{actual_bpm_range_raw_f32, normalize_float_digits, resolve_display_bpm};
-use crate::math::{round_dp, round_sig_figs_6, round_sig_figs_itg, roundtrip_bpm_itg};
+use crate::bpm::{actual_bpm_range_raw_f32, normalize_float_digits, resolve_display_bpm_bounds};
+use crate::math::{
+    round_dp, round_sig_figs_6, round_sig_figs_itg, round_ties_even_f64_small, roundtrip_bpm_itg,
+};
 use crate::patterns::{CustomPatternSummary, PatternCounts, PatternVariant};
 use crate::stats::{
     ArrowStats, RADAR_CATEGORY_COUNT, StreamCounts, visit_measure_spacing, visit_stream_sequences,
@@ -15,8 +16,8 @@ use crate::stats::{
 use crate::step_parity::{RowAnnotation, TechCounts};
 use crate::timing::{
     SpeedUnit, TimingFormat, TimingSegments, beat_to_note_row, format_bpm_segments_f32_like_itg,
-    native_bpms_display, normalize_scrolls_like_itg, normalize_speeds_like_itg, note_row_to_beat,
-    steps_timing_allowed,
+    normalize_scrolls_like_itg, normalize_speeds_like_itg, note_row_to_beat, steps_timing_allowed,
+    write_native_bpms,
 };
 
 #[inline(always)]
@@ -53,7 +54,7 @@ fn timing_fixed_6(value: f64) -> f64 {
     if !value.is_finite() || value.abs() >= 8_388_608.0 {
         return value;
     }
-    (value * 1_000_000.0).round_ties_even() / 1_000_000.0
+    round_ties_even_f64_small(value * 1_000_000.0) / 1_000_000.0
 }
 
 #[derive(Clone, Copy)]
@@ -570,11 +571,18 @@ fn write_json_course_entry<W: Write>(
 }
 
 fn write_json_course<W: Write>(course: &CourseSummary, writer: &mut W) -> io::Result<()> {
+    let mut storage = [MaybeUninit::<u8>::uninit(); 8192];
+    let mut out = StackWriter::new(writer, &mut storage);
+    write_json_course_inner(course, &mut out)?;
+    out.flush()
+}
+
+fn write_json_course_inner<W: Write>(course: &CourseSummary, writer: &mut W) -> io::Result<()> {
     let mut root = JsonObjectWriter::new(writer, 0)?;
     root.field_string("course", &course.course)?;
     root.field_string("course_difficulty", &course.course_difficulty)?;
     root.field_string("step_type", &course.step_type)?;
-    root.field_display_string("length", course.total_length)?;
+    root.field_i32_string("length", course.total_length)?;
     root.field_with("sha1_hashes", |writer, _| {
         write_json_course_hashes(writer, &course.sha1_hashes)
     })?;
@@ -597,7 +605,7 @@ fn write_json_course<W: Write>(course: &CourseSummary, writer: &mut W) -> io::Re
         write_json_chart(writer, &course.chart, &dummy, indent)
     })?;
     root.finish()?;
-    writeln!(writer)
+    writer.write_all(b"\n")
 }
 const COURSE_CSV_HEADER: &[u8] = concat!(
     "Course,Difficulty,StepsType,Length,Entries,sha1_hashes,",
@@ -618,6 +626,13 @@ fn write_csv_hashes<W: Write>(writer: &mut W, hashes: &[String]) -> io::Result<(
 }
 
 fn write_csv_course<W: Write>(writer: &mut W, course: &CourseSummary) -> io::Result<()> {
+    let mut storage = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut out = StackWriter::new(writer, &mut storage);
+    write_csv_course_inner(&mut out, course)?;
+    out.flush()
+}
+
+fn write_csv_course_inner<W: Write>(writer: &mut W, course: &CourseSummary) -> io::Result<()> {
     writer.write_all(COURSE_CSV_HEADER)?;
     writer.write_all(b"\n")?;
     write!(
@@ -765,12 +780,55 @@ fn add_indefinite_segment<T: PartialEq>(segments: &mut Vec<(f64, T)>, beat: f64,
     );
 }
 
-fn parse_tickcounts(opt: Option<&str>) -> Vec<(f64, i32)> {
-    let capacity = opt.map_or(0, |text| estimate_text_segments(text, 6));
-    let Some(s) = opt else {
-        return vec![(0.0, 4)];
-    };
+const DEFAULT_TICKCOUNTS: &[(f64, i32)] = &[(0.0, 4)];
+const DEFAULT_TIME_SIGNATURES: &[(f64, i32, i32)] = &[(0.0, 4, 4)];
+const DEFAULT_COMBOS: &[(f64, i32, i32)] = &[(0.0, 1, 1)];
+const DEFAULT_LABELS: &[(f64, &str)] = &[(0.0, "Song Start")];
 
+enum SmallTiming<T: 'static> {
+    Borrowed(&'static [T]),
+    One([T; 1]),
+    Many(Vec<T>),
+}
+
+impl<T: Copy + 'static> SmallTiming<T> {
+    #[inline(always)]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::One(one) => one.as_slice(),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    fn into_owned(self) -> Vec<T> {
+        match self {
+            Self::Borrowed(s) => s.to_vec(),
+            Self::One([item]) => vec![item],
+            Self::Many(v) => v,
+        }
+    }
+}
+
+fn parse_tickcounts_small(opt: Option<&str>) -> SmallTiming<(f64, i32)> {
+    let Some(s) = opt else {
+        return SmallTiming::Borrowed(DEFAULT_TICKCOUNTS);
+    };
+    if !s.contains(',') {
+        let segment = s.trim();
+        if !segment.is_empty() {
+            let mut parts = segment.split('=');
+            if let (Some(beat_str), Some(count_str)) = (parts.next(), parts.next())
+                && let (Ok(beat), Ok(count)) =
+                    (beat_str.trim().parse::<f64>(), count_str.trim().parse::<i32>())
+            {
+                let qbeat = note_row_to_beat(beat_to_note_row(beat));
+                return SmallTiming::One([(qbeat, count)]);
+            }
+        }
+        return SmallTiming::Borrowed(DEFAULT_TICKCOUNTS);
+    }
+    let capacity = estimate_text_segments(s, 6);
     let mut segments = Vec::new();
     for segment in s.split(',') {
         let segment = segment.trim();
@@ -797,10 +855,15 @@ fn parse_tickcounts(opt: Option<&str>) -> Vec<(f64, i32)> {
     }
 
     if segments.is_empty() {
-        return vec![(0.0, 4)];
+        return SmallTiming::Borrowed(DEFAULT_TICKCOUNTS);
     }
 
-    segments
+    SmallTiming::Many(segments)
+}
+
+#[cfg(test)]
+fn parse_tickcounts(opt: Option<&str>) -> Vec<(f64, i32)> {
+    parse_tickcounts_small(opt).into_owned()
 }
 
 fn estimate_text_segments(text: &str, bytes_per_segment: usize) -> usize {
@@ -808,15 +871,40 @@ fn estimate_text_segments(text: &str, bytes_per_segment: usize) -> usize {
     text.len().div_ceil(bytes_per_segment).clamp(4, 4_096)
 }
 
-fn parse_timing_triples(
+fn parse_timing_triples_small(
     opt: Option<&str>,
     capacity: usize,
-    default: (f64, i32, i32),
+    default_slice: &'static [(f64, i32, i32)],
     prefix_default: bool,
-) -> Vec<(f64, i32, i32)> {
+) -> SmallTiming<(f64, i32, i32)> {
     let Some(text) = opt else {
-        return vec![default];
+        return SmallTiming::Borrowed(default_slice);
     };
+    let default = default_slice[0];
+    if !text.contains(',') {
+        let segment = text.trim();
+        if !segment.is_empty() {
+            let mut parts = segment.split('=');
+            if let (Some(beat_s), Some(first_s), Some(second_s)) =
+                (parts.next(), parts.next(), parts.next())
+                && let (Ok(beat), Ok(first), Ok(second)) = (
+                    beat_s.trim().parse::<f64>(),
+                    first_s.trim().parse::<i32>(),
+                    second_s.trim().parse::<i32>(),
+                )
+            {
+                let row = beat_to_note_row(beat);
+                if !(prefix_default && row > 0) {
+                    return SmallTiming::One([(note_row_to_beat(row), first, second)]);
+                }
+                if first == default.1 && second == default.2 {
+                    return SmallTiming::Borrowed(default_slice);
+                }
+                return SmallTiming::Many(vec![default, (note_row_to_beat(row), first, second)]);
+            }
+        }
+        return SmallTiming::Borrowed(default_slice);
+    }
 
     let mut segments = Vec::new();
     for segment in text
@@ -852,19 +940,29 @@ fn parse_timing_triples(
         );
     }
     if segments.is_empty() {
-        return vec![default];
+        return SmallTiming::Borrowed(default_slice);
     }
-    segments
+    SmallTiming::Many(segments)
 }
 
-fn parse_time_signatures(opt: Option<&str>) -> Vec<(f64, i32, i32)> {
+fn parse_time_signatures_small(opt: Option<&str>) -> SmallTiming<(f64, i32, i32)> {
     let capacity = opt.map_or(0, |text| estimate_text_segments(text, 7) + 1);
-    parse_timing_triples(opt, capacity, (0.0, 4, 4), true)
+    parse_timing_triples_small(opt, capacity, DEFAULT_TIME_SIGNATURES, true)
 }
 
-fn parse_combos(opt: Option<&str>) -> Vec<(f64, i32, i32)> {
+fn parse_combos_small(opt: Option<&str>) -> SmallTiming<(f64, i32, i32)> {
     let capacity = opt.map_or(0, |text| estimate_text_segments(text, 8));
-    parse_timing_triples(opt, capacity, (0.0, 1, 1), false)
+    parse_timing_triples_small(opt, capacity, DEFAULT_COMBOS, false)
+}
+
+#[cfg(test)]
+fn parse_time_signatures(opt: Option<&str>) -> Vec<(f64, i32, i32)> {
+    parse_time_signatures_small(opt).into_owned()
+}
+
+#[cfg(test)]
+fn parse_combos(opt: Option<&str>) -> Vec<(f64, i32, i32)> {
+    parse_combos_small(opt).into_owned()
 }
 
 struct NormalizedTimingTables {
@@ -876,52 +974,148 @@ struct NormalizedTimingTables {
     scrolls: Vec<(f64, f64)>,
 }
 
-struct TimingTextTables {
-    time_signatures: Vec<(f64, i32, i32)>,
-    labels: Vec<(f64, String)>,
-    tickcounts: Vec<(f64, i32)>,
-    combos: Vec<(f64, i32, i32)>,
+enum TimingLabels<'a> {
+    Default,
+    One([(f64, &'a str); 1]),
+    Parsed(Vec<(f64, &'a str)>),
 }
 
-fn build_timing_text_tables(chart: &ChartSummary, simfile: &SimfileSummary) -> TimingTextTables {
+impl TimingLabels<'_> {
+    #[inline(always)]
+    fn as_slice(&self) -> &[(f64, &str)] {
+        match self {
+            Self::Default => DEFAULT_LABELS,
+            Self::One(one) => one.as_slice(),
+            Self::Parsed(items) => items.as_slice(),
+        }
+    }
+
+    fn into_owned(self) -> Vec<(f64, String)> {
+        match self {
+            Self::Default => vec![(0.0, "Song Start".to_string())],
+            Self::One([(beat, label)]) => vec![(beat, label.to_owned())],
+            Self::Parsed(items) => items
+                .into_iter()
+                .map(|(beat, label)| (beat, label.to_owned()))
+                .collect(),
+        }
+    }
+}
+
+struct TimingTextTables<'a> {
+    time_signatures: SmallTiming<(f64, i32, i32)>,
+    labels: TimingLabels<'a>,
+    tickcounts: SmallTiming<(f64, i32)>,
+    combos: SmallTiming<(f64, i32, i32)>,
+}
+
+fn parse_labels_borrowed<'a>(opt: Option<&'a str>) -> TimingLabels<'a> {
+    let Some(s) = opt else {
+        return TimingLabels::Default;
+    };
+    if !s.contains(',') {
+        if let Some((beat_str, label_raw)) = s.split_once('=')
+            && let Ok(beat) = beat_str.trim().parse::<f64>()
+        {
+            let label = label_raw.trim();
+            if !label.is_empty() {
+                return TimingLabels::One([(note_row_to_beat(beat_to_note_row(beat)), label)]);
+            }
+        }
+        return TimingLabels::Default;
+    }
+    let capacity = estimate_text_segments(s, 16);
+    let mut segments: Vec<(f64, &'a str)> = Vec::new();
+    for segment in s.split(',') {
+        let Some((beat_str, label_raw)) = segment.split_once('=') else {
+            continue;
+        };
+        let Ok(beat) = beat_str.trim().parse::<f64>() else {
+            continue;
+        };
+        let label = label_raw.trim();
+        if label.is_empty() {
+            continue;
+        }
+        if segments.is_empty() {
+            segments.reserve(capacity);
+        }
+        add_indefinite_segment(&mut segments, beat, label);
+    }
+
+    if segments.is_empty() {
+        return TimingLabels::Default;
+    }
+
+    TimingLabels::Parsed(segments)
+}
+
+fn build_timing_text_tables<'a>(
+    chart: &'a ChartSummary,
+    simfile: &'a SimfileSummary,
+) -> TimingTextTables<'a> {
     let allow_steps_timing = steps_timing_allowed(simfile.ssc_version, simfile.timing_format);
     let finalize = |value: f64| timing_fixed_6(value);
 
-    let mut time_signatures = parse_time_signatures(chart_or_global(
+    let mut time_signatures = parse_time_signatures_small(chart_or_global(
         allow_steps_timing,
         chart.chart_has_own_timing,
         chart.chart_time_signatures.as_deref(),
         &simfile.normalized_time_signatures,
     ));
-    for (beat, _, _) in &mut time_signatures {
-        *beat = finalize(*beat);
+    match time_signatures {
+        SmallTiming::Borrowed(_) => {}
+        SmallTiming::One(ref mut one) => one[0].0 = finalize(one[0].0),
+        SmallTiming::Many(ref mut items) => {
+            for (beat, _, _) in items {
+                *beat = finalize(*beat);
+            }
+        }
     }
-    let mut labels = parse_labels(chart_or_global(
+    let mut labels = parse_labels_borrowed(chart_or_global(
         allow_steps_timing,
         chart.chart_has_own_timing,
         chart.chart_labels.as_deref(),
         &simfile.normalized_labels,
     ));
-    for (beat, _) in &mut labels {
-        *beat = finalize(*beat);
+    match labels {
+        TimingLabels::Default => {}
+        TimingLabels::One(ref mut one) => one[0].0 = finalize(one[0].0),
+        TimingLabels::Parsed(ref mut items) => {
+            for (beat, _) in items {
+                *beat = finalize(*beat);
+            }
+        }
     }
-    let mut tickcounts = parse_tickcounts(chart_or_global(
+    let mut tickcounts = parse_tickcounts_small(chart_or_global(
         allow_steps_timing,
         chart.chart_has_own_timing,
         chart.chart_tickcounts.as_deref(),
         &simfile.normalized_tickcounts,
     ));
-    for (beat, _) in &mut tickcounts {
-        *beat = finalize(*beat);
+    match tickcounts {
+        SmallTiming::Borrowed(_) => {}
+        SmallTiming::One(ref mut one) => one[0].0 = finalize(one[0].0),
+        SmallTiming::Many(ref mut items) => {
+            for (beat, _) in items {
+                *beat = finalize(*beat);
+            }
+        }
     }
-    let mut combos = parse_combos(chart_or_global(
+    let mut combos = parse_combos_small(chart_or_global(
         allow_steps_timing,
         chart.chart_has_own_timing,
         chart.chart_combos.as_deref(),
         &simfile.normalized_combos,
     ));
-    for (beat, _, _) in &mut combos {
-        *beat = finalize(*beat);
+    match combos {
+        SmallTiming::Borrowed(_) => {}
+        SmallTiming::One(ref mut one) => one[0].0 = finalize(one[0].0),
+        SmallTiming::Many(ref mut items) => {
+            for (beat, _, _) in items {
+                *beat = finalize(*beat);
+            }
+        }
     }
 
     TimingTextTables {
@@ -972,10 +1166,10 @@ fn build_normalized_timing_tables(
     } = build_timing_text_tables(chart, simfile);
 
     NormalizedTimingTables {
-        time_signatures,
-        labels,
-        tickcounts,
-        combos,
+        time_signatures: time_signatures.into_owned(),
+        labels: labels.into_owned(),
+        tickcounts: tickcounts.into_owned(),
+        combos: combos.into_owned(),
         speeds,
         scrolls,
     }
@@ -1044,39 +1238,9 @@ pub fn build_timing_snapshot(chart: &ChartSummary, simfile: &SimfileSummary) -> 
     }
 }
 
+#[cfg(test)]
 fn parse_labels(opt: Option<&str>) -> Vec<(f64, String)> {
-    let capacity = opt.map_or(0, |text| estimate_text_segments(text, 16));
-    let Some(s) = opt else {
-        return vec![(0.0, "Song Start".to_string())];
-    };
-
-    let mut segments = Vec::new();
-    for segment in s.split(',') {
-        let Some((beat_str, label_raw)) = segment.split_once('=') else {
-            continue;
-        };
-        let Ok(beat) = beat_str.trim().parse::<f64>() else {
-            continue;
-        };
-        let label = label_raw.trim();
-        if label.is_empty() {
-            continue;
-        }
-        if segments.is_empty() {
-            segments.reserve(capacity);
-        }
-        add_indefinite_segment(&mut segments, beat, Cow::Borrowed(label));
-    }
-
-    if segments.is_empty() {
-        return vec![(0.0, "Song Start".to_string())];
-    }
-
-    // Own only surviving labels; equal-sized tuples let collect reuse the Vec.
-    segments
-        .into_iter()
-        .map(|(beat, label)| (beat, label.into_owned()))
-        .collect()
+    parse_labels_borrowed(opt).into_owned()
 }
 
 fn count_timing_segments_from_str(s: &str) -> u32 {
@@ -1973,18 +2137,190 @@ impl<'a, W: Write, const N: usize> StackWriter<'a, W, N> {
     }
 }
 
-fn write_json_native_bpms<W: Write>(writer: &mut W, bpms: &[(f32, f32)]) -> io::Result<()> {
-    let mut storage = [MaybeUninit::<u8>::uninit(); 16_384];
-    let mut buffer = StackText::new(&mut storage);
-    // Quantized beats and round-tripped BPMs are finite and need at least 8
-    // characters each. With '=' and commas, the minimum is 18 * len - 1.
-    if bpms.len() > 16_384 / 18 || write!(&mut buffer, "{}", native_bpms_display(bpms)).is_err() {
-        writer.write_all(b"\"")?;
-        write!(writer, "{}", native_bpms_display(bpms))?;
-        return writer.write_all(b"\"");
+impl<W: Write, const N: usize> Write for StackWriter<'_, W, N> {
+    #[inline(always)]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.push_bytes(buf)?;
+        Ok(buf.len())
     }
+
+    #[inline(always)]
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.push_bytes(buf)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        StackWriter::flush(self)
+    }
+}
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+#[inline(always)]
+fn fmt_u32_into(mut value: u32, buf: &mut [u8; 12]) -> usize {
+    let mut pos = buf.len();
+    while value >= 100 {
+        let rem = ((value % 100) * 2) as usize;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+    if value >= 10 {
+        let rem = (value * 2) as usize;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + value as u8;
+    }
+    pos
+}
+
+#[inline(always)]
+fn write_i32<W: Write>(writer: &mut W, value: i32) -> io::Result<()> {
+    let mut buf = [0u8; 12];
+    let neg = value < 0;
+    let abs = value.unsigned_abs();
+    let mut pos = fmt_u32_into(abs, &mut buf);
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    writer.write_all(&buf[pos..])
+}
+
+const TWO52: f64 = 4_503_599_627_370_496.0;
+
+/// Formats finite `value` identically to `{value:.0}` when safely away from `.5` ties.
+#[inline]
+fn write_f64_fixed0<W: Write>(writer: &mut W, value: f64) -> io::Result<()> {
+    let abs = value.abs();
+    if abs < 1_000_000_000.0 {
+        let sum = abs + TWO52;
+        let rounded = sum - TWO52;
+        if (abs - rounded).abs() < 0.4999 {
+            let mut buf = [0u8; 12];
+            // Low 32 bits of `TWO52` are 0 and `rounded <= 1e9 < 2^32`.
+            let mut pos = fmt_u32_into(sum.to_bits() as u32, &mut buf);
+            if value.is_sign_negative() {
+                pos -= 1;
+                buf[pos] = b'-';
+            }
+            return writer.write_all(&buf[pos..]);
+        }
+    }
+    write!(writer, "{value:.0}")
+}
+
+/// Formats finite `value` identically to `{value:.2}` when safely away from halfway ties.
+#[inline]
+fn write_f64_fixed2<W: Write>(writer: &mut W, value: f64) -> io::Result<()> {
+    let abs = value.abs();
+    if abs < 1_000_000.0 {
+        let scaled = abs * 100.0;
+        let sum = scaled + TWO52;
+        let rounded = sum - TWO52;
+        // For `abs < 1e6`, `scaled < 1e8` has ULP <= 2^-26 < 1.5e-8, so `|scaled - rounded| < 0.4999`
+        // guarantees exact `abs * 100` cannot cross any `.5` rounding boundary.
+        if (scaled - rounded).abs() < 0.4999 {
+            let n = sum.to_bits() as u32;
+            let whole = n / 100;
+            let frac = ((n % 100) * 2) as usize;
+            let mut buf = [0u8; 16];
+            let mut pos = buf.len();
+            pos -= 2;
+            buf[pos] = DEC_DIGITS_LUT[frac];
+            buf[pos + 1] = DEC_DIGITS_LUT[frac + 1];
+            pos -= 1;
+            buf[pos] = b'.';
+            let mut w = whole;
+            while w >= 100 {
+                let rem = ((w % 100) * 2) as usize;
+                w /= 100;
+                pos -= 2;
+                buf[pos] = DEC_DIGITS_LUT[rem];
+                buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+            }
+            if w >= 10 {
+                let rem = (w * 2) as usize;
+                pos -= 2;
+                buf[pos] = DEC_DIGITS_LUT[rem];
+                buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+            } else {
+                pos -= 1;
+                buf[pos] = b'0' + w as u8;
+            }
+            if value.is_sign_negative() {
+                pos -= 1;
+                buf[pos] = b'-';
+            }
+            return writer.write_all(&buf[pos..]);
+        }
+    }
+    write!(writer, "{value:.2}")
+}
+
+/// Formats finite `value` identically to `{value:.3}` when safely away from halfway ties.
+#[inline]
+fn write_f64_fixed3<W: Write>(writer: &mut W, value: f64) -> io::Result<()> {
+    let abs = value.abs();
+    if abs < 1_000_000.0 {
+        let scaled = abs * 1000.0;
+        let sum = scaled + TWO52;
+        let rounded = sum - TWO52;
+        // For `abs < 1e6`, `scaled < 1e9` has ULP <= 2^-22 < 2.4e-7, so `|scaled - rounded| < 0.4999`
+        // guarantees exact `abs * 1000` cannot cross any `.5` rounding boundary.
+        if (scaled - rounded).abs() < 0.4999 {
+            let n = sum.to_bits() as u32;
+            let whole = n / 1000;
+            let frac = n % 1000;
+            let mut buf = [0u8; 16];
+            let mut pos = buf.len();
+            let lo2 = ((frac % 100) * 2) as usize;
+            pos -= 3;
+            buf[pos] = b'0' + (frac / 100) as u8;
+            buf[pos + 1] = DEC_DIGITS_LUT[lo2];
+            buf[pos + 2] = DEC_DIGITS_LUT[lo2 + 1];
+            pos -= 1;
+            buf[pos] = b'.';
+            let mut w = whole;
+            while w >= 100 {
+                let rem = ((w % 100) * 2) as usize;
+                w /= 100;
+                pos -= 2;
+                buf[pos] = DEC_DIGITS_LUT[rem];
+                buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+            }
+            if w >= 10 {
+                let rem = (w * 2) as usize;
+                pos -= 2;
+                buf[pos] = DEC_DIGITS_LUT[rem];
+                buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+            } else {
+                pos -= 1;
+                buf[pos] = b'0' + w as u8;
+            }
+            if value.is_sign_negative() {
+                pos -= 1;
+                buf[pos] = b'-';
+            }
+            return writer.write_all(&buf[pos..]);
+        }
+    }
+    write!(writer, "{value:.3}")
+}
+
+fn write_json_native_bpms<W: Write>(writer: &mut W, bpms: &[(f32, f32)]) -> io::Result<()> {
     writer.write_all(b"\"")?;
-    writer.write_all(buffer.as_bytes())?;
+    write_native_bpms(writer, bpms)?;
     writer.write_all(b"\"")
 }
 
@@ -1993,7 +2329,7 @@ fn write_json_number<W: Write>(writer: &mut W, key: &str, f: f64) -> io::Result<
         return writer.write_all(b"null");
     }
     match key {
-        "offset" => write!(writer, "{f:.3}"),
+        "offset" => write_f64_fixed3(writer, f),
         "beat0_offset_seconds"
         | "beat0_group_offset_seconds"
         | "duration_seconds"
@@ -2004,7 +2340,7 @@ fn write_json_number<W: Write>(writer: &mut W, key: &str, f: f64) -> io::Result<
         | "display_bpm_max"
         | "bpm" => write_json_raw_f64(writer, f),
         _ if f.to_bits() == 0 => writer.write_all(b"0.00"),
-        _ => write!(writer, "{f:.2}"),
+        _ => write_f64_fixed2(writer, f),
     }
 }
 struct JsonObjectWriter<'a, W> {
@@ -2023,13 +2359,20 @@ impl<'a, W: Write> JsonObjectWriter<'a, W> {
         })
     }
 
+    #[inline(always)]
     fn begin_field(&mut self) -> io::Result<usize> {
-        if !self.first {
-            self.writer.write_all(b",\n")?;
-        }
-        self.first = false;
+        const COMMA_NL_SPACES: &[u8; 66] =
+            b",\n                                                                ";
         let value_indent = self.indent + 2;
-        write_indent(self.writer, value_indent)?;
+        if self.first {
+            self.first = false;
+            write_indent(self.writer, value_indent)?;
+        } else if value_indent <= 64 {
+            self.writer.write_all(&COMMA_NL_SPACES[..2 + value_indent])?;
+        } else {
+            self.writer.write_all(b",\n")?;
+            write_indent(self.writer, value_indent)?;
+        }
         Ok(value_indent)
     }
 
@@ -2049,14 +2392,10 @@ impl<'a, W: Write> JsonObjectWriter<'a, W> {
         self.field_with(key, |writer, _| write_json_string(writer, value))
     }
 
-    fn field_display_string(
-        &mut self,
-        key: &'static str,
-        value: impl std::fmt::Display,
-    ) -> io::Result<()> {
+    fn field_i32_string(&mut self, key: &'static str, value: i32) -> io::Result<()> {
         self.field_with(key, |writer, _| {
             writer.write_all(b"\"")?;
-            write!(writer, "{value}")?;
+            write_i32(writer, value)?;
             writer.write_all(b"\"")
         })
     }
@@ -2075,8 +2414,15 @@ impl<'a, W: Write> JsonObjectWriter<'a, W> {
         })
     }
 
+    #[inline(always)]
     fn finish(self) -> io::Result<()> {
+        const NL_SPACES: &[u8; 65] =
+            b"\n                                                                ";
         if !self.first {
+            if self.indent <= 64 {
+                self.writer.write_all(&NL_SPACES[..=self.indent])?;
+                return self.writer.write_all(b"}");
+            }
             self.writer.write_all(b"\n")?;
         }
         write_indent(self.writer, self.indent)?;
@@ -2096,17 +2442,11 @@ fn write_json_u32_object<W: Write>(
     object.finish()
 }
 
-fn write_u32<W: Write>(writer: &mut W, mut value: u32) -> io::Result<()> {
-    let mut buffer = [0u8; 10];
-    let mut start = buffer.len();
-    loop {
-        start -= 1;
-        buffer[start] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            return writer.write_all(&buffer[start..]);
-        }
-    }
+#[inline(always)]
+fn write_u32<W: Write>(writer: &mut W, value: u32) -> io::Result<()> {
+    let mut buffer = [0u8; 12];
+    let start = fmt_u32_into(value, &mut buffer);
+    writer.write_all(&buffer[start..])
 }
 
 fn write_json_chart_info<W: Write>(
@@ -2518,7 +2858,9 @@ fn write_json_speed_iter<W: Write>(
         write_json_raw_f64(writer, ratio)?;
         writer.write_all(b", ")?;
         write_json_raw_f64(writer, delay)?;
-        write!(writer, ", {unit}]")?;
+        writer.write_all(b", ")?;
+        write_i32(writer, unit)?;
+        writer.write_all(b"]")?;
     }
     writer.write_all(b"\n")?;
     write_indent(writer, indent)?;
@@ -2547,7 +2889,11 @@ fn write_json_native_speeds<W: Write>(
         write_json_raw_f64(writer, timing_fixed_6(f64::from(ratio)))?;
         writer.write_all(b", ")?;
         write_json_raw_f64(writer, timing_fixed_6(f64::from(delay)))?;
-        write!(writer, ", {}]", i32::from(unit == SpeedUnit::Seconds))?;
+        writer.write_all(if unit == SpeedUnit::Seconds {
+            b", 1]"
+        } else {
+            b", 0]"
+        })?;
     }
     writer.write_all(b"\n")?;
     write_indent(writer, indent)?;
@@ -2606,8 +2952,8 @@ fn write_json_timing<W: Write>(
         .chart_display_bpm
         .as_deref()
         .filter(|s| !s.trim().is_empty());
-    let (display_bpm_min_raw, display_bpm_max_raw, display_bpm) =
-        resolve_display_bpm(display_tag, bpm_min_raw, bpm_max_raw, 1.0);
+    let (display_bpm_min_raw, display_bpm_max_raw) =
+        resolve_display_bpm_bounds(display_tag, bpm_min_raw, bpm_max_raw, 1.0);
     let display_bpm_min = round_sig_figs_6(round_sig_figs_itg(display_bpm_min_raw));
     let display_bpm_max = round_sig_figs_6(round_sig_figs_itg(display_bpm_max_raw));
     let hash_bpms_cached = chart
@@ -2632,7 +2978,15 @@ fn write_json_timing<W: Write>(
     })?;
     object.field_f64("bpm_min", bpm_min)?;
     object.field_f64("bpm_max", bpm_max)?;
-    object.field_string("display_bpm", &display_bpm)?;
+    object.field_with("display_bpm", |writer, _| {
+        writer.write_all(b"\"")?;
+        write_f64_fixed0(writer, display_bpm_min_raw)?;
+        if display_bpm_min_raw != display_bpm_max_raw {
+            writer.write_all(b" - ")?;
+            write_f64_fixed0(writer, display_bpm_max_raw)?;
+        }
+        writer.write_all(b"\"")
+    })?;
     object.field_f64("display_bpm_min", display_bpm_min)?;
     object.field_f64("display_bpm_max", display_bpm_max)?;
     object.field_with("bpms", |writer, indent| {
@@ -2676,7 +3030,11 @@ fn write_json_timing<W: Write>(
             let (beat, numerator, denominator) = time_signatures[idx];
             writer.write_all(b"[")?;
             write_json_raw_f64(writer, beat)?;
-            write!(writer, ", {numerator}, {denominator}]")
+            writer.write_all(b", ")?;
+            write_i32(writer, numerator)?;
+            writer.write_all(b", ")?;
+            write_i32(writer, denominator)?;
+            writer.write_all(b"]")
         })
     })?;
     object.field_with("warps", |writer, indent| {
@@ -2693,9 +3051,9 @@ fn write_json_timing<W: Write>(
     })?;
     object.field_with("labels", |writer, indent| {
         write_json_multiline_array(writer, labels.len(), indent, |writer, idx, _| {
-            let (beat, label) = &labels[idx];
+            let &(beat, label) = &labels[idx];
             writer.write_all(b"[")?;
-            write_json_raw_f64(writer, *beat)?;
+            write_json_raw_f64(writer, beat)?;
             writer.write_all(b", ")?;
             write_json_string(writer, label)?;
             writer.write_all(b"]")
@@ -2706,7 +3064,9 @@ fn write_json_timing<W: Write>(
             let (beat, count) = tickcounts[idx];
             writer.write_all(b"[")?;
             write_json_raw_f64(writer, beat)?;
-            write!(writer, ", {count}]")
+            writer.write_all(b", ")?;
+            write_i32(writer, count)?;
+            writer.write_all(b"]")
         })
     })?;
     object.field_with("combos", |writer, indent| {
@@ -2714,7 +3074,11 @@ fn write_json_timing<W: Write>(
             let (beat, combo, miss) = combos[idx];
             writer.write_all(b"[")?;
             write_json_raw_f64(writer, beat)?;
-            write!(writer, ", {combo}, {miss}]")
+            writer.write_all(b", ")?;
+            write_i32(writer, combo)?;
+            writer.write_all(b", ")?;
+            write_i32(writer, miss)?;
+            writer.write_all(b"]")
         })
     })?;
     object.field_with("speeds", |writer, indent| {
@@ -2816,16 +3180,7 @@ fn write_json_u32_array<W: Write>(writer: &mut W, values: &[usize]) -> io::Resul
     out.push_byte(b'[')?;
     let mut buf = [0u8; 12];
     for (idx, &raw) in values.iter().enumerate() {
-        let mut value = raw as u32;
-        let mut start = buf.len();
-        loop {
-            start -= 1;
-            buf[start] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
+        let mut start = fmt_u32_into(raw as u32, &mut buf);
         if idx != 0 {
             start -= 2;
             buf[start] = b',';
@@ -3228,6 +3583,13 @@ fn write_json_chart<W: Write>(
 ///
 /// Returns the first I/O error produced by `writer`.
 pub fn write_json_all<W: Write>(simfile: &SimfileSummary, writer: &mut W) -> io::Result<()> {
+    let mut storage = [MaybeUninit::<u8>::uninit(); 8192];
+    let mut out = StackWriter::new(writer, &mut storage);
+    write_json_all_inner(simfile, &mut out)?;
+    out.flush()
+}
+
+fn write_json_all_inner<W: Write>(simfile: &SimfileSummary, writer: &mut W) -> io::Result<()> {
     let mut root = JsonObjectWriter::new(writer, 0)?;
     root.field_string("title", &simfile.title_str)?;
     root.field_string("subtitle", &simfile.subtitle_str)?;
@@ -3235,13 +3597,15 @@ pub fn write_json_all<W: Write>(simfile: &SimfileSummary, writer: &mut W) -> io:
     root.field_string("title_trans", &simfile.titletranslit_str)?;
     root.field_string("subtitle_trans", &simfile.subtitletranslit_str)?;
     root.field_string("artist_trans", &simfile.artisttranslit_str)?;
-    root.field_display_string("length", simfile.total_length)?;
+    root.field_i32_string("length", simfile.total_length)?;
     if (simfile.min_bpm - simfile.max_bpm).abs() < f64::EPSILON {
         root.field_f64("bpm", simfile.min_bpm)?;
     } else {
         root.field_with("bpm", |writer, _| {
             writer.write_all(b"\"")?;
-            write!(writer, "{:.0}-{:.0}", simfile.min_bpm, simfile.max_bpm)?;
+            write_f64_fixed0(writer, simfile.min_bpm)?;
+            writer.write_all(b"-")?;
+            write_f64_fixed0(writer, simfile.max_bpm)?;
             writer.write_all(b"\"")
         })?;
     }
@@ -3262,7 +3626,7 @@ pub fn write_json_all<W: Write>(simfile: &SimfileSummary, writer: &mut W) -> io:
         )
     })?;
     root.finish()?;
-    writeln!(writer)
+    writer.write_all(b"\n")
 }
 
 const CSV_HEADER_BASE: &str = "Title,Subtitle,Artist,Title trans,Subtitle trans,Artist trans,Length,BPM,BPM Tier,min_bpm,max_bpm,average_bpm,median bpm,BPM-data,offset,file_md5_hash,step_type,difficulty,rating,step_artist,tech_notation,sha1_hash,bpm_neutral_hash,total_arrows,left_arrows,down_arrows,up_arrows,right_arrows,total_steps,jumps,hands,holds,rolls,mines,lifts,fakes,stops_freezes,delays,warps,speeds,scrolls,total_streams,16th_streams,20th_streams,24th_streams,32nd_streams,total_breaks,sn_breaks,stream_percent,adj_stream_percent,max_nps,median_nps,matrix_rating";
@@ -3273,27 +3637,40 @@ const CSV_HEADER_TECH: &str = "crossovers,half_crossovers,full_crossovers,footsw
 const CSV_HEADER_PATTERN_3: &str = "total staircases,left_staircases,right_staircases,left_inv_staircases,right_inv_staircases,total_alt_staircases,left_alt_staircases,right_alt_staircases,left_inv_alt_staircases,right_inv_alt_staircases,total_double_staircases,left_double_staircases,right_double_staircases,left_inv_double_staircases,right_inv_double_staircases,total_sweeps,left_sweeps,right_sweeps,left_inv_sweeps,right_inv_sweeps,total_candle_sweeps,left_candle_sweeps,right_candle_sweeps,left_inv_candle_sweeps,right_inv_candle_sweeps,total copters,left_copters,right_copters,left_inv_copters,right_inv_copters,total_spirals,left_spirals,right_spirals,left_inv_spirals,right_inv_spirals,total_turbo_candles,left_turbo_candles,right_turbo_candles,left_inv_turbo_candles,right_inv_turbo_candles,total_hip_breakers,left_hip_breakers,right_hip_breakers,left_inv_hip_breakers,right_inv_hip_breakers,total_doritos,left_doritos,right_doritos,left_inv_doritos,right_inv_doritos,total_luchis,left_du_luchis,left_ud_luchis,right_du_luchis,right_ud_luchis";
 
 fn write_csv_all<W: Write>(writer: &mut W, simfile: &SimfileSummary) -> io::Result<()> {
+    let mut storage = [MaybeUninit::<u8>::uninit(); 8192];
+    let mut out = StackWriter::new(writer, &mut storage);
+    write_csv_all_inner(&mut out, simfile)?;
+    out.flush()
+}
+
+fn write_csv_all_inner<W: Write>(writer: &mut W, simfile: &SimfileSummary) -> io::Result<()> {
     writer.write_all(CSV_HEADER_BASE.as_bytes())?;
     if simfile.pattern_counts_enabled {
-        write!(writer, ",{CSV_HEADER_PATTERN_1}")?;
+        writer.write_all(b",")?;
+        writer.write_all(CSV_HEADER_PATTERN_1.as_bytes())?;
     }
-    write!(writer, ",{CSV_HEADER_BREAKDOWNS}")?;
+    writer.write_all(b",")?;
+    writer.write_all(CSV_HEADER_BREAKDOWNS.as_bytes())?;
     if simfile.pattern_counts_enabled {
-        write!(writer, ",{CSV_HEADER_PATTERN_2}")?;
+        writer.write_all(b",")?;
+        writer.write_all(CSV_HEADER_PATTERN_2.as_bytes())?;
     }
     if simfile.tech_counts_enabled {
-        write!(writer, ",{CSV_HEADER_TECH}")?;
+        writer.write_all(b",")?;
+        writer.write_all(CSV_HEADER_TECH.as_bytes())?;
     }
     if simfile.pattern_counts_enabled {
-        write!(writer, ",{CSV_HEADER_PATTERN_3}")?;
+        writer.write_all(b",")?;
+        writer.write_all(CSV_HEADER_PATTERN_3.as_bytes())?;
         if let Some(first_chart) = simfile.charts.first() {
             for cp in &first_chart.custom_patterns {
-                write!(writer, ",custom_pattern_{}", cp.pattern)?;
+                writer.write_all(b",custom_pattern_")?;
+                writer.write_all(cp.pattern.as_bytes())?;
             }
         }
     }
 
-    writeln!(writer)?;
+    writer.write_all(b"\n")?;
 
     for chart in &simfile.charts {
         write_csv_row(writer, simfile, chart)?;
@@ -3361,18 +3738,60 @@ fn push_str<W: Write>(out: &mut CsvRow<'_, W>, value: &str) {
     });
 }
 
-fn push_num<W: Write, T: std::fmt::Display>(out: &mut CsvRow<'_, W>, value: T) {
-    out.write_field(|writer| write!(writer, "{value}"));
+#[inline(always)]
+fn write_csv_f64<W: Write>(writer: &mut W, value: f64) -> io::Result<()> {
+    let mut buf = [0u8; 24];
+    if let Some(text) = format_fixed6_shortest(value, &mut buf) {
+        writer.write_all(text)
+    } else {
+        write!(writer, "{value}")
+    }
 }
 
+#[inline(always)]
+fn push_f64<W: Write>(out: &mut CsvRow<'_, W>, value: f64) {
+    out.write_field(|writer| write_csv_f64(writer, value));
+}
+
+#[inline(always)]
 fn push_count<W: Write>(out: &mut CsvRow<'_, W>, value: u32) {
     out.write_field(|writer| write_u32(writer, value));
 }
 
 fn write_duration<W: Write>(writer: &mut W, seconds: i32) -> io::Result<()> {
-    let minutes = seconds / 60;
-    let seconds = seconds % 60;
-    write!(writer, "{minutes}m {seconds:02}s")
+    if seconds < 0 {
+        let minutes = seconds / 60;
+        let rem = seconds % 60;
+        return write!(writer, "{minutes}m {rem:02}s");
+    }
+    let minutes = (seconds / 60) as u32;
+    let rem = ((seconds % 60) * 2) as usize;
+    let mut buf = [0u8; 16];
+    let mut pos = buf.len();
+    pos -= 5;
+    buf[pos] = b'm';
+    buf[pos + 1] = b' ';
+    buf[pos + 2] = DEC_DIGITS_LUT[rem];
+    buf[pos + 3] = DEC_DIGITS_LUT[rem + 1];
+    buf[pos + 4] = b's';
+    let mut m = minutes;
+    while m >= 100 {
+        let r = ((m % 100) * 2) as usize;
+        m /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[r];
+        buf[pos + 1] = DEC_DIGITS_LUT[r + 1];
+    }
+    if m >= 10 {
+        let r = (m * 2) as usize;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[r];
+        buf[pos + 1] = DEC_DIGITS_LUT[r + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + m as u8;
+    }
+    writer.write_all(&buf[pos..])
 }
 
 fn push_duration<W: Write>(out: &mut CsvRow<'_, W>, seconds: i32) {
@@ -3380,7 +3799,11 @@ fn push_duration<W: Write>(out: &mut CsvRow<'_, W>, seconds: i32) {
 }
 
 fn push_bpm_range<W: Write>(out: &mut CsvRow<'_, W>, min_bpm: f64, max_bpm: f64) {
-    out.write_field(|writer| write!(writer, "{min_bpm}-{max_bpm}"));
+    out.write_field(|writer| {
+        write_csv_f64(writer, min_bpm)?;
+        writer.write_all(b"-")?;
+        write_csv_f64(writer, max_bpm)
+    });
 }
 
 // CSV column order is part of the report contract and is kept visible here.
@@ -3401,17 +3824,17 @@ fn write_csv_row<W: Write>(
     push_duration(&mut row, simfile.total_length);
 
     if (simfile.min_bpm - simfile.max_bpm).abs() < f64::EPSILON {
-        push_num(&mut row, simfile.min_bpm);
+        push_f64(&mut row, simfile.min_bpm);
     } else {
         push_bpm_range(&mut row, simfile.min_bpm, simfile.max_bpm);
     }
 
-    push_num(&mut row, simfile.min_bpm);
-    push_num(&mut row, simfile.max_bpm);
-    push_num(&mut row, simfile.average_bpm);
-    push_num(&mut row, simfile.median_bpm);
+    push_f64(&mut row, simfile.min_bpm);
+    push_f64(&mut row, simfile.max_bpm);
+    push_f64(&mut row, simfile.average_bpm);
+    push_f64(&mut row, simfile.median_bpm);
     push_str(&mut row, &simfile.normalized_bpms);
-    push_num(&mut row, simfile.offset);
+    push_f64(&mut row, simfile.offset);
     push_str(&mut row, "");
 
     push_str(&mut row, &chart.step_type_str);
@@ -3495,48 +3918,48 @@ fn write_csv_row<W: Write>(
     push_count(&mut row, chart.stream_counts.run32_streams);
     push_count(&mut row, total_breaks);
     push_count(&mut row, chart.stream_counts.sn_breaks);
-    push_num(&mut row, adj_stream_percent);
+    push_f64(&mut row, adj_stream_percent);
     push_str(&mut row, "");
 
-    push_num(&mut row, chart.max_nps);
-    push_num(&mut row, chart.median_nps);
-    push_num(&mut row, chart.matrix_rating);
+    push_f64(&mut row, chart.max_nps);
+    push_f64(&mut row, chart.median_nps);
+    push_f64(&mut row, chart.matrix_rating);
 
     if simfile.pattern_counts_enabled {
-        push_num(&mut row, chart.mono_total);
+        push_count(&mut row, chart.mono_total);
 
         let left_foot_candles = count(&chart.detected_patterns, PatternVariant::CandleLeft);
         let right_foot_candles = count(&chart.detected_patterns, PatternVariant::CandleRight);
         let total_candles = left_foot_candles + right_foot_candles;
-        push_num(&mut row, total_candles);
-        push_num(&mut row, left_foot_candles);
-        push_num(&mut row, right_foot_candles);
-        push_num(&mut row, chart.candle_percent);
+        push_count(&mut row, total_candles);
+        push_count(&mut row, left_foot_candles);
+        push_count(&mut row, right_foot_candles);
+        push_f64(&mut row, chart.candle_percent);
 
-        push_num(&mut row, chart.mono_total);
-        push_num(&mut row, chart.facing_left);
-        push_num(&mut row, chart.facing_right);
-        push_num(&mut row, chart.mono_percent);
+        push_count(&mut row, chart.mono_total);
+        push_count(&mut row, chart.facing_left);
+        push_count(&mut row, chart.facing_right);
+        push_f64(&mut row, chart.mono_percent);
 
         let box_parts = compute_box_parts(&chart.detected_patterns);
         let corner_boxes = box_parts.ld + box_parts.lu + box_parts.rd + box_parts.ru;
         let total_boxes = box_parts.lr + box_parts.ud + corner_boxes;
-        push_num(&mut row, total_boxes);
-        push_num(&mut row, box_parts.lr);
-        push_num(&mut row, box_parts.ud);
-        push_num(&mut row, corner_boxes);
-        push_num(&mut row, box_parts.ld);
-        push_num(&mut row, box_parts.lu);
-        push_num(&mut row, box_parts.rd);
-        push_num(&mut row, box_parts.ru);
+        push_count(&mut row, total_boxes);
+        push_count(&mut row, box_parts.lr);
+        push_count(&mut row, box_parts.ud);
+        push_count(&mut row, corner_boxes);
+        push_count(&mut row, box_parts.ld);
+        push_count(&mut row, box_parts.lu);
+        push_count(&mut row, box_parts.rd);
+        push_count(&mut row, box_parts.ru);
 
         let total_anchors =
             chart.anchor_left + chart.anchor_down + chart.anchor_up + chart.anchor_right;
-        push_num(&mut row, total_anchors);
-        push_num(&mut row, chart.anchor_left);
-        push_num(&mut row, chart.anchor_down);
-        push_num(&mut row, chart.anchor_up);
-        push_num(&mut row, chart.anchor_right);
+        push_count(&mut row, total_anchors);
+        push_count(&mut row, chart.anchor_left);
+        push_count(&mut row, chart.anchor_down);
+        push_count(&mut row, chart.anchor_up);
+        push_count(&mut row, chart.anchor_right);
     }
 
     push_str(&mut row, &chart.sn_detailed_breakdown);
@@ -3550,34 +3973,34 @@ fn write_csv_row<W: Write>(
         let tower_parts = compute_tower_parts(&chart.detected_patterns);
         let corner_towers = tower_parts.ld + tower_parts.lu + tower_parts.rd + tower_parts.ru;
         let total_towers = tower_parts.lr + tower_parts.ud + corner_towers;
-        push_num(&mut row, total_towers);
-        push_num(&mut row, tower_parts.lr);
-        push_num(&mut row, tower_parts.ud);
-        push_num(&mut row, corner_towers);
-        push_num(&mut row, tower_parts.ld);
-        push_num(&mut row, tower_parts.lu);
-        push_num(&mut row, tower_parts.rd);
-        push_num(&mut row, tower_parts.ru);
+        push_count(&mut row, total_towers);
+        push_count(&mut row, tower_parts.lr);
+        push_count(&mut row, tower_parts.ud);
+        push_count(&mut row, corner_towers);
+        push_count(&mut row, tower_parts.ld);
+        push_count(&mut row, tower_parts.lu);
+        push_count(&mut row, tower_parts.rd);
+        push_count(&mut row, tower_parts.ru);
 
         let triangle_parts = compute_triangle_parts(&chart.detected_patterns);
         let total_triangles =
             triangle_parts.ldl + triangle_parts.lul + triangle_parts.rdr + triangle_parts.rur;
-        push_num(&mut row, total_triangles);
-        push_num(&mut row, triangle_parts.ldl);
-        push_num(&mut row, triangle_parts.lul);
-        push_num(&mut row, triangle_parts.rdr);
-        push_num(&mut row, triangle_parts.rur);
+        push_count(&mut row, total_triangles);
+        push_count(&mut row, triangle_parts.ldl);
+        push_count(&mut row, triangle_parts.lul);
+        push_count(&mut row, triangle_parts.rdr);
+        push_count(&mut row, triangle_parts.rur);
     }
 
     if simfile.tech_counts_enabled {
-        push_num(&mut row, chart.tech_counts.crossovers);
-        push_num(&mut row, chart.tech_counts.footswitches);
-        push_num(&mut row, chart.tech_counts.up_footswitches);
-        push_num(&mut row, chart.tech_counts.down_footswitches);
-        push_num(&mut row, chart.tech_counts.sideswitches);
-        push_num(&mut row, chart.tech_counts.jacks);
-        push_num(&mut row, chart.tech_counts.brackets);
-        push_num(&mut row, chart.tech_counts.doublesteps);
+        push_count(&mut row, chart.tech_counts.crossovers);
+        push_count(&mut row, chart.tech_counts.footswitches);
+        push_count(&mut row, chart.tech_counts.up_footswitches);
+        push_count(&mut row, chart.tech_counts.down_footswitches);
+        push_count(&mut row, chart.tech_counts.sideswitches);
+        push_count(&mut row, chart.tech_counts.jacks);
+        push_count(&mut row, chart.tech_counts.brackets);
+        push_count(&mut row, chart.tech_counts.doublesteps);
     }
 
     if simfile.pattern_counts_enabled {
@@ -3589,11 +4012,11 @@ fn write_csv_row<W: Write>(
             PatternVariant::StaircaseInvRight,
         );
         let total_staircases = stairs.left + stairs.right + stairs.left_inv + stairs.right_inv;
-        push_num(&mut row, total_staircases);
-        push_num(&mut row, stairs.left);
-        push_num(&mut row, stairs.right);
-        push_num(&mut row, stairs.left_inv);
-        push_num(&mut row, stairs.right_inv);
+        push_count(&mut row, total_staircases);
+        push_count(&mut row, stairs.left);
+        push_count(&mut row, stairs.right);
+        push_count(&mut row, stairs.left_inv);
+        push_count(&mut row, stairs.right_inv);
 
         let alt_stairs = compute_stair_parts(
             &chart.detected_patterns,
@@ -3617,16 +4040,16 @@ fn write_csv_row<W: Write>(
             + double_stairs.left_inv
             + double_stairs.right_inv;
 
-        push_num(&mut row, total_alt);
-        push_num(&mut row, alt_stairs.left);
-        push_num(&mut row, alt_stairs.right);
-        push_num(&mut row, alt_stairs.left_inv);
-        push_num(&mut row, alt_stairs.right_inv);
-        push_num(&mut row, total_double);
-        push_num(&mut row, double_stairs.left);
-        push_num(&mut row, double_stairs.right);
-        push_num(&mut row, double_stairs.left_inv);
-        push_num(&mut row, double_stairs.right_inv);
+        push_count(&mut row, total_alt);
+        push_count(&mut row, alt_stairs.left);
+        push_count(&mut row, alt_stairs.right);
+        push_count(&mut row, alt_stairs.left_inv);
+        push_count(&mut row, alt_stairs.right_inv);
+        push_count(&mut row, total_double);
+        push_count(&mut row, double_stairs.left);
+        push_count(&mut row, double_stairs.right);
+        push_count(&mut row, double_stairs.left_inv);
+        push_count(&mut row, double_stairs.right_inv);
 
         let sweeps = compute_sweep_parts(
             &chart.detected_patterns,
@@ -3636,11 +4059,11 @@ fn write_csv_row<W: Write>(
             PatternVariant::SweepInvRight,
         );
         let total_sweeps = sweeps.left + sweeps.right + sweeps.left_inv + sweeps.right_inv;
-        push_num(&mut row, total_sweeps);
-        push_num(&mut row, sweeps.left);
-        push_num(&mut row, sweeps.right);
-        push_num(&mut row, sweeps.left_inv);
-        push_num(&mut row, sweeps.right_inv);
+        push_count(&mut row, total_sweeps);
+        push_count(&mut row, sweeps.left);
+        push_count(&mut row, sweeps.right);
+        push_count(&mut row, sweeps.left_inv);
+        push_count(&mut row, sweeps.right_inv);
 
         let candle_sweeps = compute_sweep_parts(
             &chart.detected_patterns,
@@ -3653,11 +4076,11 @@ fn write_csv_row<W: Write>(
             + candle_sweeps.right
             + candle_sweeps.left_inv
             + candle_sweeps.right_inv;
-        push_num(&mut row, total_candle_sweeps);
-        push_num(&mut row, candle_sweeps.left);
-        push_num(&mut row, candle_sweeps.right);
-        push_num(&mut row, candle_sweeps.left_inv);
-        push_num(&mut row, candle_sweeps.right_inv);
+        push_count(&mut row, total_candle_sweeps);
+        push_count(&mut row, candle_sweeps.left);
+        push_count(&mut row, candle_sweeps.right);
+        push_count(&mut row, candle_sweeps.left_inv);
+        push_count(&mut row, candle_sweeps.right_inv);
 
         let copters = compute_simple_quad_parts(
             &chart.detected_patterns,
@@ -3667,11 +4090,11 @@ fn write_csv_row<W: Write>(
             PatternVariant::CopterInvRight,
         );
         let total_copters = copters.a + copters.b + copters.c + copters.d;
-        push_num(&mut row, total_copters);
-        push_num(&mut row, copters.a);
-        push_num(&mut row, copters.b);
-        push_num(&mut row, copters.c);
-        push_num(&mut row, copters.d);
+        push_count(&mut row, total_copters);
+        push_count(&mut row, copters.a);
+        push_count(&mut row, copters.b);
+        push_count(&mut row, copters.c);
+        push_count(&mut row, copters.d);
 
         let spirals = compute_simple_quad_parts(
             &chart.detected_patterns,
@@ -3681,11 +4104,11 @@ fn write_csv_row<W: Write>(
             PatternVariant::SpiralInvRight,
         );
         let total_spirals = spirals.a + spirals.b + spirals.c + spirals.d;
-        push_num(&mut row, total_spirals);
-        push_num(&mut row, spirals.a);
-        push_num(&mut row, spirals.b);
-        push_num(&mut row, spirals.c);
-        push_num(&mut row, spirals.d);
+        push_count(&mut row, total_spirals);
+        push_count(&mut row, spirals.a);
+        push_count(&mut row, spirals.b);
+        push_count(&mut row, spirals.c);
+        push_count(&mut row, spirals.d);
 
         let turbo_candles = compute_simple_quad_parts(
             &chart.detected_patterns,
@@ -3696,11 +4119,11 @@ fn write_csv_row<W: Write>(
         );
         let total_turbo_candles =
             turbo_candles.a + turbo_candles.b + turbo_candles.c + turbo_candles.d;
-        push_num(&mut row, total_turbo_candles);
-        push_num(&mut row, turbo_candles.a);
-        push_num(&mut row, turbo_candles.b);
-        push_num(&mut row, turbo_candles.c);
-        push_num(&mut row, turbo_candles.d);
+        push_count(&mut row, total_turbo_candles);
+        push_count(&mut row, turbo_candles.a);
+        push_count(&mut row, turbo_candles.b);
+        push_count(&mut row, turbo_candles.c);
+        push_count(&mut row, turbo_candles.d);
 
         let hip_breakers = compute_simple_quad_parts(
             &chart.detected_patterns,
@@ -3710,11 +4133,11 @@ fn write_csv_row<W: Write>(
             PatternVariant::HipBreakerInvRight,
         );
         let total_hip_breakers = hip_breakers.a + hip_breakers.b + hip_breakers.c + hip_breakers.d;
-        push_num(&mut row, total_hip_breakers);
-        push_num(&mut row, hip_breakers.a);
-        push_num(&mut row, hip_breakers.b);
-        push_num(&mut row, hip_breakers.c);
-        push_num(&mut row, hip_breakers.d);
+        push_count(&mut row, total_hip_breakers);
+        push_count(&mut row, hip_breakers.a);
+        push_count(&mut row, hip_breakers.b);
+        push_count(&mut row, hip_breakers.c);
+        push_count(&mut row, hip_breakers.d);
 
         let doritos = compute_simple_quad_parts(
             &chart.detected_patterns,
@@ -3724,11 +4147,11 @@ fn write_csv_row<W: Write>(
             PatternVariant::DoritoInvRight,
         );
         let total_doritos = doritos.a + doritos.b + doritos.c + doritos.d;
-        push_num(&mut row, total_doritos);
-        push_num(&mut row, doritos.a);
-        push_num(&mut row, doritos.b);
-        push_num(&mut row, doritos.c);
-        push_num(&mut row, doritos.d);
+        push_count(&mut row, total_doritos);
+        push_count(&mut row, doritos.a);
+        push_count(&mut row, doritos.b);
+        push_count(&mut row, doritos.c);
+        push_count(&mut row, doritos.d);
 
         let luchis = compute_simple_quad_parts(
             &chart.detected_patterns,
@@ -3738,14 +4161,14 @@ fn write_csv_row<W: Write>(
             PatternVariant::LuchiRightUD,
         );
         let total_luchis = luchis.a + luchis.b + luchis.c + luchis.d;
-        push_num(&mut row, total_luchis);
-        push_num(&mut row, luchis.a);
-        push_num(&mut row, luchis.b);
-        push_num(&mut row, luchis.c);
-        push_num(&mut row, luchis.d);
+        push_count(&mut row, total_luchis);
+        push_count(&mut row, luchis.a);
+        push_count(&mut row, luchis.b);
+        push_count(&mut row, luchis.c);
+        push_count(&mut row, luchis.d);
 
         for cp in &chart.custom_patterns {
-            push_num(&mut row, cp.count);
+            push_count(&mut row, cp.count);
         }
     }
 

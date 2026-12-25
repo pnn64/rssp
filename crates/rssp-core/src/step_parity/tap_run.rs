@@ -23,7 +23,8 @@
 // Capacity is fixed at TAP_SHAPES orders (under 4 KiB inline). Layers outside
 // the set use the slower loops, so lookups never insert, evict, or allocate, and
 // every row does the same bounded amount of work.
-use super::lanes::{self, LANES, Lanes, Words};
+use super::lanes;
+use super::lanes::{LANES, Lanes, Words};
 use super::tap_list::{is_plain_tap, solvable_gap};
 use super::tap_row::{FOOT_SLOTS, TapStates};
 use super::{
@@ -59,11 +60,9 @@ pub(super) struct TapMove {
     // with the foot that tapped last (`same`).
     cross: Words,
     same: Words,
-    // Undivided movement costs by the column moved from. The slot of the last column
-    // is an unplaced foot, which comes from nowhere.
+    // Undivided movement costs by the column moved from. Lane `last` holds the
+    // cost of moving the foot on `last` to `col`, and is masked out for `cross`.
     pub(super) reach: [f32; SINGLE_COLS],
-    // The one from the last column, for the foot that is on it.
-    reach_last: f32,
     // The sideswitch cost included in `cross` or `same`.
     pub(super) side: f32,
     // Whether the last column is tapped again.
@@ -71,14 +70,23 @@ pub(super) struct TapMove {
 }
 
 impl TapMove {
-    /// The cost of moving the foot that tapped last, or of its jack.
+    /// Movement steps from one vector divide: `cross_step` (lane `last` cleared)
+    /// and `same_step` (lane `last` broadcast, or fast jack cost when repeating).
     #[inline(always)]
-    pub(super) fn same_step(&self, elapsed: f32) -> f32 {
-        let mut step = self.reach_last / elapsed;
-        if self.repeats && elapsed.to_bits() < JACK_THRESHOLD.to_bits() {
-            step += quick_jack_cost(elapsed);
-        }
-        step
+    pub(super) fn steps<V: Lanes>(
+        &self,
+        last: usize,
+        on_last: V,
+        elapsed: f32,
+    ) -> (V, V) {
+        let quot = V::quotients(&self.reach, elapsed);
+        let cross_step = quot.without(on_last);
+        let same_step = if self.repeats && elapsed.to_bits() < JACK_THRESHOLD.to_bits() {
+            V::splat_cost(quick_jack_cost(elapsed))
+        } else {
+            quot.splat_lane(last)
+        };
+        (cross_step, same_step)
     }
 }
 
@@ -220,14 +228,7 @@ fn build_move(layout: &StageLayout, states: &TapStates, last: usize, col: usize)
     TapMove {
         cross: costs(1),
         same: costs(0),
-        reach: std::array::from_fn(|from| {
-            if from == last {
-                0.0
-            } else {
-                layout_movement_cost(layout, from, col)
-            }
-        }),
-        reach_last: layout_movement_cost(layout, last, col),
+        reach: std::array::from_fn(|from| layout_movement_cost(layout, from, col)),
         side,
         repeats: last == col,
     }
@@ -365,23 +366,21 @@ fn solve_tap<V: Lanes>(
     tap: &TapMove,
     elapsed: f32,
 ) -> (V, u32) {
+    let (on_last, on_col) = (V::load(&ON.0[last]), V::load(&ON.0[col]));
     let (mut cross, mut same) = (V::load(&tap.cross), V::load(&tap.same));
     if is_within(elapsed, FOOTSWITCH_COSTS_FROM, SLOW_FOOTSWITCH_IGNORE) {
         let footswitch = tap_footswitch_cost(elapsed);
         if tap.repeats {
             cross = charge_lanes(cross, footswitch, tap.side, V::splat(u32::MAX));
         } else {
-            same = charge_lanes(same, footswitch, tap.side, V::load(&ON.0[col]));
+            same = charge_lanes(same, footswitch, tap.side, on_col);
         }
     }
-    let same_step = tap.same_step(elapsed);
-    let cross_step = V::quotients(&tap.reach, elapsed);
-    let same_step = V::splat_cost(same_step);
+    let (cross_step, same_step) = tap.steps(last, on_last, elapsed);
     // Edges that cross end in the half they do not come from.
     let cross = costs.add(cross.add(cross_step)).swap_halves();
     let same = costs.add(same.add(same_step));
 
-    let (on_last, on_col) = (V::load(&ON.0[last]), V::load(&ON.0[col]));
     let merging = V::splat_cost(f32::INFINITY).or_else(on_last.or(on_col), same);
     let (mut crossed, mut unplaced) = (cross.lowest(), merging.lowest());
     // A repeated column merges both groups into one slot.
@@ -391,14 +390,16 @@ fn solve_tap<V: Lanes>(
     }
     let ties =
         cross.equals(crossed).mask_bits() | merging.equals(unplaced).mask_bits() << SAME_SHIFT;
-    let costs = same.or_else(on_last, crossed).or_else(on_col, unplaced);
+    // `on_col` and `on_last` are disjoint unless `tap.repeats`, in which case
+    // `crossed == unplaced`, so blending `unplaced` first is identical.
+    let costs = same.or_else(on_col, unplaced).or_else(on_last, crossed);
     (costs, ties)
 }
 
 /// Solves consecutive plain taps from `start` on, beginning at a precomputed
 /// layer. Returns the first unsolved row.
 #[inline(always)]
-fn solve_run<V: Lanes>(
+pub(super) fn solve_run_in<V: Lanes>(
     g: &mut StepParityGenerator,
     table: &TapTable,
     mut shape: usize,
@@ -471,17 +472,29 @@ fn solve_run<V: Lanes>(
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-fn solve_run_wide(
+#[inline(never)]
+pub(super) fn solve_run_wide(
     g: &mut StepParityGenerator,
     table: &TapTable,
     shape: usize,
     start: usize,
 ) -> usize {
-    solve_run::<lanes::Wide>(g, table, shape, start)
+    solve_run_in::<lanes::Wide>(g, table, shape, start)
+}
+
+#[inline(never)]
+pub(super) fn solve_run_baseline(
+    g: &mut StepParityGenerator,
+    table: &TapTable,
+    shape: usize,
+    start: usize,
+) -> usize {
+    solve_run_in::<lanes::Baseline>(g, table, shape, start)
 }
 
 /// Solves consecutive plain taps from `start` on, beginning at a precomputed
 /// layer. Returns the first unsolved row.
+#[cfg(test)]
 pub(super) fn solve_tap_run(
     g: &mut StepParityGenerator,
     table: &TapTable,
@@ -493,7 +506,7 @@ pub(super) fn solve_tap_run(
         // SAFETY: AVX2 was just detected.
         return unsafe { solve_run_wide(g, table, shape, start) };
     }
-    solve_run::<lanes::Baseline>(g, table, shape, start)
+    solve_run_baseline(g, table, shape, start)
 }
 
 /// Follows the solved path back through a run, from its written-out node `cur`
@@ -537,27 +550,28 @@ pub(super) fn backtrack_run(
             u64::from((word >> 8) & 0xf) | (u64::from((word >> 12) & 0xf) << 36);
         let tied_map = (cross_bytes << (last << 3)) | (same_bytes << (col << 3));
         let tied = ((tied_map >> (slot << 3)) & 0xff) as u32;
-        if tied != 0 {
-            if tied & tied.wrapping_sub(1) == 0 {
-                slot = tied.trailing_zeros() as usize % TAP_LAYER;
-            } else {
-                // SAFETY: `shape < TAP_SHAPES` as above.
-                let tags = unsafe { table.tags.get_unchecked(shape) };
-                let mut mask = tied;
-                let mut best_slot = mask.trailing_zeros() as usize % TAP_LAYER;
-                let mut best_tag = tags[best_slot];
-                mask &= mask - 1;
-                while mask != 0 {
-                    let cand = mask.trailing_zeros() as usize % TAP_LAYER;
-                    let tag = tags[cand];
-                    if tag < best_tag {
-                        best_tag = tag;
-                        best_slot = cand;
-                    }
-                    mask &= mask - 1;
+        if tied & tied.wrapping_sub(1) == 0 {
+            // Covers both `tied == 0` (~50% of rows) and single-winner edges without a
+            // hard-to-predict branch; lowers to `bsf` + `cmovne`.
+            let next_slot = tied.trailing_zeros() as usize % TAP_LAYER;
+            slot = if tied != 0 { next_slot } else { slot };
+        } else {
+            // SAFETY: `shape < TAP_SHAPES` as above.
+            let tags = unsafe { table.tags.get_unchecked(shape) };
+            let mut mask = tied;
+            let mut best_slot = mask.trailing_zeros() as usize % TAP_LAYER;
+            let mut best_tag = tags[best_slot];
+            mask &= mask - 1;
+            while mask != 0 {
+                let cand = mask.trailing_zeros() as usize % TAP_LAYER;
+                let tag = tags[cand];
+                if tag < best_tag {
+                    best_tag = tag;
+                    best_slot = cand;
                 }
-                slot = best_slot;
+                mask &= mask - 1;
             }
+            slot = best_slot;
         }
         col = last;
         if word & RUN_ENTRY != 0 {
@@ -627,8 +641,8 @@ mod tests {
                 (costs.collect::<Vec<_>>(), g.single_nodes)
             };
             let detected = run(solve_tap_run);
-            assert_eq!(run(solve_run::<lanes::Baseline>), detected, "shape {shape}");
-            assert_eq!(run(solve_run::<lanes::Arrays>), detected, "shape {shape}");
+            assert_eq!(run(solve_run_in::<lanes::Baseline>), detected, "shape {shape}");
+            assert_eq!(run(solve_run_in::<lanes::Arrays>), detected, "shape {shape}");
         }
     }
 

@@ -192,45 +192,59 @@ pub(super) struct RowStep {
     holder_at: [u8; MAX_PLACED],
 }
 
-const ROW_STEP: RowStep = RowStep {
-    key: 0,
-    fields: 0,
-    jack_spots: 0,
-    hold_spots: 0,
-    switch_spots: 0,
-    side_spots: 0,
-    entry: [0.0; 3],
-    twisted: 0.0,
-    source_at: [0; MAX_PLACED],
-    feet: 0,
-    stepping: 0,
-    one_side: false,
-    held: 0,
-    bracket: [0.0; 4],
-    reach: [[0.0; SOURCES]; MAX_PLACED],
-    switch: [[0.0; SOURCES]; MAX_PLACED],
-    same_side: [0; MAX_PLACED],
-    holder_at: [0; MAX_PLACED],
-};
-
 /// Steps reused by every row of a chart, and rewritten for each row's placements.
-/// Either foot can take a lone tap, so those need two. Clearing all of them costs
-/// more than solving a short chart, so each set waits for a row that needs it.
-#[derive(Default)]
+/// Initialized in place via cold helpers to avoid large stack temporaries.
 pub(super) struct RowSteps {
-    taps: Option<[RowStep; TAP_FEET.len()]>,
-    any: Option<[RowStep; MAX_PLACEMENTS]>,
+    taps: MaybeUninit<[RowStep; TAP_FEET.len()]>,
+    any: MaybeUninit<[RowStep; MAX_PLACEMENTS]>,
+    taps_ready: bool,
+    any_ready: bool,
+}
+
+impl Default for RowSteps {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            taps: MaybeUninit::uninit(),
+            any: MaybeUninit::uninit(),
+            taps_ready: false,
+            any_ready: false,
+        }
+    }
 }
 
 impl RowSteps {
-    // Eager values would be cleared again for every row.
-    #[allow(clippy::unnecessary_lazy_evaluations)]
+    #[inline(always)]
     fn for_placements(&mut self, count: usize) -> &mut [RowStep] {
         if count <= TAP_FEET.len() {
-            &mut self.taps.get_or_insert_with(|| [ROW_STEP; TAP_FEET.len()])[..count]
+            if !self.taps_ready {
+                self.init_taps();
+            }
+            // SAFETY: `init_taps` zero-initialized `self.taps` (`ROW_STEP` is all zeros).
+            unsafe { &mut self.taps.assume_init_mut()[..count] }
         } else {
-            &mut self.any.get_or_insert_with(|| [ROW_STEP; MAX_PLACEMENTS])[..count]
+            if !self.any_ready {
+                self.init_any();
+            }
+            // SAFETY: `init_any` zero-initialized `self.any` (`ROW_STEP` is all zeros).
+            unsafe { &mut self.any.assume_init_mut()[..count] }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_taps(&mut self) {
+        // SAFETY: `RowStep` consists of plain numeric/bool fields where all-zero is `ROW_STEP`.
+        unsafe { std::ptr::write_bytes(self.taps.as_mut_ptr(), 0, 1) };
+        self.taps_ready = true;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_any(&mut self) {
+        // SAFETY: `RowStep` consists of plain numeric/bool fields where all-zero is `ROW_STEP`.
+        unsafe { std::ptr::write_bytes(self.any.as_mut_ptr(), 0, 1) };
+        self.any_ready = true;
     }
 }
 
@@ -242,6 +256,7 @@ const fn source_shift(foot: usize) -> u8 {
     8 * (foot as u8 - 1)
 }
 
+#[inline(always)]
 fn step_reach<const COLS: usize>(
     out: &mut RowStep,
     placement: &Placement,
@@ -490,7 +505,11 @@ pub(super) fn solve_row<const COLS: usize, const PLAIN: bool>(
     } else {
         0.0
     };
-    let bracket_taps = [BRACKETTAP_WEIGHT, BRACKETTAP_WEIGHT * (1.0 / elapsed)];
+    let bracket_taps = if PLAIN {
+        [0.0, 0.0]
+    } else {
+        [BRACKETTAP_WEIGHT, BRACKETTAP_WEIGHT * (1.0 / elapsed)]
+    };
     let jack = tap_jack_cost(elapsed);
     // Costs only add up when time does not run backward. An edge from a path that
     // costs no less than the best is then useless. Skipping it pays on doubles,
@@ -654,6 +673,28 @@ pub(super) fn solve_row<const COLS: usize, const PLAIN: bool>(
         }
     }
 }
+
+#[cfg(test)]
+const ROW_STEP: RowStep = RowStep {
+    key: 0,
+    fields: 0,
+    jack_spots: 0,
+    hold_spots: 0,
+    switch_spots: 0,
+    side_spots: 0,
+    entry: [0.0; 3],
+    twisted: 0.0,
+    source_at: [0; MAX_PLACED],
+    feet: 0,
+    stepping: 0,
+    one_side: false,
+    held: 0,
+    bracket: [0.0; 4],
+    reach: [[0.0; SOURCES]; MAX_PLACED],
+    switch: [[0.0; SOURCES]; MAX_PLACED],
+    same_side: [0; MAX_PLACED],
+    holder_at: [0; MAX_PLACED],
+};
 
 #[cfg(test)]
 mod tests {

@@ -50,16 +50,22 @@ pub(crate) fn tap_mask8(row: [u8; 8]) -> Option<u8> {
 #[cfg(target_feature = "sse2")]
 #[inline(always)]
 fn block_masks<const TAPS: bool>(rows: &[[u8; 4]; 4]) -> (u16, bool) {
-    use simd::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8};
+    use simd::{
+        _mm_andnot_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8, _mm_setzero_si128, _mm_slli_epi16, _mm_xor_si128,
+    };
     // SAFETY: SSE2 is enabled and the rows are exactly one unaligned vector.
     unsafe {
         let bytes = _mm_loadu_si128(rows.as_ptr().cast());
-        let is = |cell: u8| _mm_cmpeq_epi8(bytes, _mm_set1_epi8(cell as i8));
         if TAPS {
-            let taps = is(b'1');
-            let known = _mm_movemask_epi8(_mm_or_si128(taps, is(b'0')));
-            return (_mm_movemask_epi8(taps) as u16, known == 0xffff);
+            let x = _mm_xor_si128(bytes, _mm_set1_epi8(b'0' as i8));
+            let non_tap = _mm_andnot_si128(_mm_set1_epi8(1), x);
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(non_tap, _mm_setzero_si128())) != 0xffff {
+                return (0, false);
+            }
+            return (_mm_movemask_epi8(_mm_slli_epi16::<7>(x)) as u16, true);
         }
+        let is = |cell: u8| _mm_cmpeq_epi8(bytes, _mm_set1_epi8(cell as i8));
         let notes = _mm_or_si128(_mm_or_si128(is(b'1'), is(b'2')), is(b'4'));
         (_mm_movemask_epi8(notes) as u16, true)
     }
@@ -115,29 +121,114 @@ fn full_tap_masks(rows: &[[u8; 4]; MASK_ROWS]) -> (u64, bool) {
     }
 }
 
+#[cfg(target_feature = "sse2")]
+#[inline(always)]
+fn half_tap_masks(rows: &[[u8; 4]; 8]) -> (u64, bool) {
+    use simd::{
+        _mm_andnot_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8, _mm_setzero_si128, _mm_slli_epi16, _mm_xor_si128,
+    };
+    // SAFETY: SSE2 is enabled and `rows` is `8 * 4 = 32` contiguous bytes.
+    unsafe {
+        let ptr = rows.as_ptr().cast::<u8>();
+        let b0 = _mm_set1_epi8(b'0' as i8);
+        let x0 = _mm_xor_si128(_mm_loadu_si128(ptr.cast()), b0);
+        let x1 = _mm_xor_si128(_mm_loadu_si128(ptr.add(16).cast()), b0);
+        let non_tap = _mm_andnot_si128(_mm_set1_epi8(1), _mm_or_si128(x0, x1));
+        if _mm_movemask_epi8(_mm_cmpeq_epi8(non_tap, _mm_setzero_si128())) != 0xffff {
+            return (0, false);
+        }
+        let m0 = _mm_movemask_epi8(_mm_slli_epi16::<7>(x0)) as u16;
+        let m1 = _mm_movemask_epi8(_mm_slli_epi16::<7>(x1)) as u16;
+        (u64::from(m0) | (u64::from(m1) << 16), true)
+    }
+}
+
 #[inline(always)]
 fn row_masks<const TAPS: bool>(rows: &[[u8; 4]]) -> (u64, bool) {
-    #[cfg(target_feature = "sse2")]
-    if TAPS && let Some(full) = rows.first_chunk::<MASK_ROWS>() {
-        return full_tap_masks(full);
+    if TAPS {
+        match rows.len() {
+            1 => {
+                return match tap_mask4(rows[0]) {
+                    Some(m) => (u64::from(m), true),
+                    None => (0, false),
+                };
+            }
+            2 => {
+                return match (tap_mask4(rows[0]), tap_mask4(rows[1])) {
+                    (Some(m0), Some(m1)) => (u64::from(m0) | (u64::from(m1) << 4), true),
+                    _ => (0, false),
+                };
+            }
+            #[cfg(target_feature = "sse2")]
+            4 => {
+                let (m, ok) = block_masks::<true>(rows.first_chunk::<4>().unwrap());
+                return (u64::from(m), ok);
+            }
+            #[cfg(target_feature = "sse2")]
+            8 => return half_tap_masks(rows.first_chunk::<8>().unwrap()),
+            #[cfg(target_feature = "sse2")]
+            MASK_ROWS.. => return full_tap_masks(rows.first_chunk::<MASK_ROWS>().unwrap()),
+            _ => {}
+        }
     }
     let (blocks, rest) = rows.as_chunks::<4>();
     let (mut masks, mut is_known) = (0, true);
     let mut shift = 0;
     for block in blocks.iter().take(MASK_ROWS / 4) {
         let (block, is_block_known) = block_masks::<TAPS>(block);
+        if TAPS && !is_block_known {
+            return (0, false);
+        }
         masks |= u64::from(block) << shift;
         is_known &= is_block_known;
         shift += 16;
     }
     if shift < 64 {
         for row in rest {
-            masks |= u64::from(note_mask(row)) << shift;
-            is_known &= !TAPS || cells4(*row) & !0x0101_0101 == 0;
+            if TAPS {
+                let Some(m) = tap_mask4(*row) else {
+                    return (0, false);
+                };
+                masks |= u64::from(m) << shift;
+            } else {
+                masks |= u64::from(note_mask(row)) << shift;
+            }
             shift += 4;
         }
     }
     (masks, is_known)
+}
+
+/// The taps, holds and rolls in 16 rows using AVX2 (two 32-byte loads).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn note_masks_avx2(rows: &[[u8; 4]; MASK_ROWS]) -> u64 {
+    use simd::{
+        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_set1_epi8,
+    };
+    // SAFETY: caller verified AVX2; `rows` is `16 * 4 = 64` contiguous bytes.
+    unsafe {
+        let ptr = rows.as_ptr().cast::<u8>();
+        let v0 = _mm256_loadu_si256(ptr.cast());
+        let v1 = _mm256_loadu_si256(ptr.add(32).cast());
+        let c1 = _mm256_set1_epi8(b'1' as i8);
+        let c2 = _mm256_set1_epi8(b'2' as i8);
+        let c4 = _mm256_set1_epi8(b'4' as i8);
+        let n0 = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v0, c1), _mm256_cmpeq_epi8(v0, c2)),
+            _mm256_cmpeq_epi8(v0, c4),
+        );
+        let n1 = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v1, c1), _mm256_cmpeq_epi8(v1, c2)),
+            _mm256_cmpeq_epi8(v1, c4),
+        );
+        let m0 = _mm256_movemask_epi8(n0).cast_unsigned();
+        let m1 = _mm256_movemask_epi8(n1).cast_unsigned();
+        u64::from(m0) | (u64::from(m1) << 32)
+    }
 }
 
 /// The taps, holds and rolls in up to `MASK_ROWS` rows, with none for rows missing.
@@ -158,6 +249,19 @@ pub(crate) fn tap_masks(rows: &[[u8; 4]]) -> Option<u64> {
 const fn count_rows(rows: u64) -> u32 {
     let pairs = (rows + (rows >> 4)) & 0x0f0f_0f0f_0f0f_0f0f;
     (pairs.wrapping_mul(0x0101_0101_0101_0101) >> 56) as u32
+}
+
+/// How many rows have each lane using hardware `popcnt`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "popcnt")]
+#[inline]
+pub(crate) unsafe fn rows_by_lane_popcnt(masks: u64) -> [u32; 4] {
+    [
+        (masks & LANE).count_ones(),
+        ((masks >> 1) & LANE).count_ones(),
+        ((masks >> 2) & LANE).count_ones(),
+        ((masks >> 3) & LANE).count_ones(),
+    ]
 }
 
 /// How many rows have each lane.

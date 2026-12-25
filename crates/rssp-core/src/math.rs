@@ -9,21 +9,72 @@ const POW10: [f64; 19] = [
     1e17, 1e18,
 ];
 
+const TWO52: f64 = 4_503_599_627_370_496.0;
+
+/// Exact IEEE-754 round-to-nearest-even for `|x| < 2^52` without a libm `rint` call on
+/// baseline x86-64.
+#[inline(always)]
+#[must_use]
+pub const fn round_ties_even_f64_small(x: f64) -> f64 {
+    #[cfg(any(target_feature = "sse4.1", target_arch = "aarch64"))]
+    {
+        x.round_ties_even()
+    }
+    #[cfg(not(any(target_feature = "sse4.1", target_arch = "aarch64")))]
+    {
+        debug_assert!(x.abs() < TWO52);
+        ((x.abs() + TWO52) - TWO52).copysign(x)
+    }
+}
+
+/// Exact IEEE-754 round-to-nearest-even for all `f64` values without a libm `rint` call
+/// on baseline x86-64.
+#[inline(always)]
+#[must_use]
+pub const fn round_ties_even_f64(x: f64) -> f64 {
+    #[cfg(any(target_feature = "sse4.1", target_arch = "aarch64"))]
+    {
+        x.round_ties_even()
+    }
+    #[cfg(not(any(target_feature = "sse4.1", target_arch = "aarch64")))]
+    {
+        let abs = x.abs();
+        if abs < TWO52 {
+            ((abs + TWO52) - TWO52).copysign(x)
+        } else {
+            x
+        }
+    }
+}
+
+/// Exact IEEE-754 round-to-nearest-even to `u64` for `0.0 <= x < 2^52`.
+#[inline(always)]
+#[must_use]
+pub const fn round_ties_even_u64_small(x: f64) -> u64 {
+    debug_assert!(x >= 0.0 && x < TWO52);
+    (x + TWO52).to_bits() - TWO52.to_bits()
+}
+
 #[inline(always)]
 fn round_sig_figs_6_impl(value: f64, fallback: f64) -> f64 {
     if value == 0.0 || !value.is_finite() {
         return value;
     }
-    if let Some(scale) = sig_figs_6_scale(value.abs()) {
-        let rounded = (value * scale).round_ties_even() / scale;
-        return if rounded.is_finite() {
-            rounded
-        } else {
-            fallback
-        };
+    let abs = value.abs();
+    if let Some(scale) = sig_figs_6_scale(abs) {
+        // `abs * scale < 1_000_000.0 < 2^52`, so the rounded product and quotient
+        // are always finite.
+        #[cfg(any(target_feature = "sse4.1", target_arch = "aarch64"))]
+        {
+            return (value * scale).round_ties_even() / scale;
+        }
+        #[cfg(not(any(target_feature = "sse4.1", target_arch = "aarch64")))]
+        {
+            return ((abs * scale + TWO52) - TWO52).copysign(value) / scale;
+        }
     }
 
-    let magnitude = value.abs().log10().floor() as i32;
+    let magnitude = abs.log10().floor() as i32;
     let power = 5 - magnitude;
 
     if !(-300..=300).contains(&power) {
@@ -31,7 +82,7 @@ fn round_sig_figs_6_impl(value: f64, fallback: f64) -> f64 {
     }
 
     let scale = 10f64.powi(power);
-    let rounded = (value * scale).round_ties_even() / scale;
+    let rounded = round_ties_even_f64(value * scale) / scale;
 
     if rounded.is_finite() {
         rounded
@@ -42,22 +93,33 @@ fn round_sig_figs_6_impl(value: f64, fallback: f64) -> f64 {
 
 #[inline(always)]
 fn sig_figs_6_scale(abs: f64) -> Option<f64> {
-    if !(1.0..1_000_000.0).contains(&abs) {
-        return None;
-    }
-    Some(if abs < 10.0 {
-        100_000.0
-    } else if abs < 100.0 {
-        10_000.0
-    } else if abs < 1_000.0 {
-        1_000.0
-    } else if abs < 10_000.0 {
-        100.0
-    } else if abs < 100_000.0 {
-        10.0
+    if abs >= 1.0 {
+        if abs < 1_000_000.0 {
+            Some(if abs < 10.0 {
+                100_000.0
+            } else if abs < 100.0 {
+                10_000.0
+            } else if abs < 1_000.0 {
+                1_000.0
+            } else if abs < 10_000.0 {
+                100.0
+            } else if abs < 100_000.0 {
+                10.0
+            } else {
+                1.0
+            })
+        } else {
+            None
+        }
+    } else if abs >= 0.01 {
+        Some(if abs >= 0.1 {
+            1_000_000.0
+        } else {
+            10_000_000.0
+        })
     } else {
-        1.0
-    })
+        None
+    }
 }
 
 #[inline(always)]
@@ -66,13 +128,12 @@ pub fn round_dp(value: f64, dp: usize) -> f64 {
     if !value.is_finite() {
         return value;
     }
-    if dp < POW10.len() {
-        let scale = POW10[dp];
-        (value * scale).round_ties_even() / scale
+    let scale = if dp < POW10.len() {
+        POW10[dp]
     } else {
-        let scale = 10_f64.powi(i32::try_from(dp).unwrap_or(0));
-        (value * scale).round_ties_even() / scale
-    }
+        10_f64.powi(i32::try_from(dp).unwrap_or(0))
+    };
+    round_ties_even_f64(value * scale) / scale
 }
 
 #[inline(always)]
@@ -95,32 +156,142 @@ pub fn fmt_dec6_itg(value: f64) -> String {
     out
 }
 
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+/// Exact `{value:.6}` formatting for any finite `f32` with `|value| < 1_000_000.0`.
+///
+/// Every finite `f32` has a 24-bit significand and `1_000_000 = 15_625 * 2^6` has a
+/// 14-bit odd factor (`24 + 14 = 38 <= 53`), so `f64::from(value.abs()) * 1_000_000.0`
+/// is mathematically exact in `f64` and `round_ties_even()` matches `{value:.6}` bit-for-bit.
+#[inline]
+#[must_use]
+pub fn fmt_f32_fixed6(value: f32, buf: &mut [u8; 20]) -> Option<&[u8]> {
+    if !value.is_finite() {
+        return None;
+    }
+    let abs = value.abs();
+    if abs >= 1_000_000.0 {
+        return None;
+    }
+    let n = round_ties_even_u64_small(f64::from(abs) * 1_000_000.0);
+    let whole = (n / 1_000_000) as u32;
+    let frac = (n % 1_000_000) as u32;
+    let mut pos = buf.len();
+    let f2 = ((frac % 100) * 2) as usize;
+    let f1 = (((frac / 100) % 100) * 2) as usize;
+    let f0 = ((frac / 10_000) * 2) as usize;
+    pos -= 7;
+    buf[pos] = b'.';
+    buf[pos + 1] = DEC_DIGITS_LUT[f0];
+    buf[pos + 2] = DEC_DIGITS_LUT[f0 + 1];
+    buf[pos + 3] = DEC_DIGITS_LUT[f1];
+    buf[pos + 4] = DEC_DIGITS_LUT[f1 + 1];
+    buf[pos + 5] = DEC_DIGITS_LUT[f2];
+    buf[pos + 6] = DEC_DIGITS_LUT[f2 + 1];
+    let mut w = whole;
+    while w >= 100 {
+        let rem = ((w % 100) * 2) as usize;
+        w /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+    if w >= 10 {
+        let rem = (w * 2) as usize;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + w as u8;
+    }
+    if value.is_sign_negative() {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    Some(&buf[pos..])
+}
+
 #[inline]
 pub(crate) fn push_dec6_itg(out: &mut String, value: f64) {
-    write!(out, "{:.6}", value as f32).expect("writing to a String cannot fail");
+    let v = value as f32;
+    let mut buf = [0u8; 20];
+    if let Some(bytes) = fmt_f32_fixed6(v, &mut buf) {
+        // SAFETY: `fmt_f32_fixed6` writes only ASCII digits, `.`, and `-`.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
+    } else {
+        write!(out, "{v:.6}").expect("writing to a String cannot fail");
+    }
 }
 
 pub(crate) fn push_dec3_half_up(out: &mut String, value: f64) {
-    let scaled = value.mul_add(1000.0, 0.5).floor();
-    if !scaled.is_finite() || scaled <= i64::MIN as f64 || scaled >= i64::MAX as f64 {
-        write!(out, "{:.3}", scaled / 1000.0).expect("writing to a String cannot fail");
-        return;
-    }
+    // Fast path for non-negative finite values < 1e6 safely away from integer boundaries:
+    // `|(value * 1000.0 + 0.5) - value.mul_add(1000.0, 0.5)| < 2e-7 << 1e-5`, so
+    // truncation matches `value.mul_add(1000.0, 0.5).floor()` bit-for-bit without
+    // libm `fma` or `floor` calls.
+    let (neg, abs) = if (0.0..1_000_000.0).contains(&value) {
+        let s = value * 1000.0 + 0.5;
+        let n = s as u64;
+        let rem = s - n as f64;
+        if rem > 1e-5 && rem < 1.0 - 1e-5 {
+            (false, n)
+        } else {
+            let scaled = value.mul_add(1000.0, 0.5).floor();
+            (false, scaled as u64)
+        }
+    } else {
+        let scaled = value.mul_add(1000.0, 0.5).floor();
+        if !scaled.is_finite() || scaled <= i64::MIN as f64 || scaled >= i64::MAX as f64 {
+            write!(out, "{:.3}", scaled / 1000.0).expect("writing to a String cannot fail");
+            return;
+        }
+        let n = scaled as i64;
+        if n < 0 {
+            (true, (-n) as u64)
+        } else {
+            (false, n as u64)
+        }
+    };
 
-    let n = scaled as i64;
-    let neg = n < 0;
-    let abs = if neg { (-n) as u64 } else { n as u64 };
     let whole = abs / 1000;
-    let frac = abs % 1000;
+    let frac = (abs % 1000) as usize;
+    let mut buf = [0u8; 28];
+    let mut pos = buf.len();
+    let lo2 = (frac % 100) * 2;
+    pos -= 4;
+    buf[pos] = b'.';
+    buf[pos + 1] = b'0' + (frac / 100) as u8;
+    buf[pos + 2] = DEC_DIGITS_LUT[lo2];
+    buf[pos + 3] = DEC_DIGITS_LUT[lo2 + 1];
 
-    if neg {
-        out.push('-');
+    let mut w = whole;
+    while w >= 100 {
+        let rem = ((w % 100) * 2) as usize;
+        w /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
     }
-    push_u64(out, whole);
-    out.push('.');
-    out.push(char::from(b'0' + (frac / 100) as u8));
-    out.push(char::from(b'0' + ((frac / 10) % 10) as u8));
-    out.push(char::from(b'0' + (frac % 10) as u8));
+    if w >= 10 {
+        let rem = (w * 2) as usize;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + w as u8;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // SAFETY: Every byte in `buf[pos..]` is ASCII (`'-'`, `'.'`, or `'0'..='9'`).
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[pos..]) });
 }
 
 pub(crate) fn push_u64(out: &mut String, mut n: u64) {
@@ -144,9 +315,22 @@ pub(crate) fn push_u64(out: &mut String, mut n: u64) {
 #[must_use]
 pub const fn lrint_f64(v: f64) -> f64 {
     if v.is_finite() {
-        v.round_ties_even()
+        round_ties_even_f64(v)
     } else {
         0.0
+    }
+}
+
+/// Saturating `lrint_f64(v) as i32` using the `1.5 * 2^52` bias trick on the
+/// in-range fast path.
+#[inline(always)]
+#[must_use]
+pub const fn lrint_f64_i32(v: f64) -> i32 {
+    const BIAS: f64 = 6_755_399_441_055_744.0;
+    if v.abs() < 2_147_483_647.5 {
+        (v + BIAS).to_bits() as i32
+    } else {
+        lrint_f64(v) as i32
     }
 }
 
@@ -278,7 +462,121 @@ pub fn roundtrip_bpm_itg(bpm: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_dec6_itg, push_dec3_half_up, push_row_beats, round_sig_figs_6};
+    use super::{
+        TWO52, fmt_dec6_itg, lrint_f64, lrint_f64_i32, push_dec3_half_up, push_row_beats,
+        round_dp, round_sig_figs_6, round_ties_even_f64, round_ties_even_u64_small,
+    };
+
+    #[test]
+    fn round_ties_even_matches_std_bit_for_bit() {
+        let mut cases = vec![
+            0.0,
+            -0.0,
+            0.25,
+            -0.25,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            0.5_f64.next_down(),
+            0.5_f64.next_up(),
+            (-0.5_f64).next_down(),
+            (-0.5_f64).next_up(),
+            TWO52 - 1.5,
+            TWO52 - 0.5,
+            TWO52,
+            TWO52.next_down(),
+            TWO52.next_up(),
+            -(TWO52 - 1.5),
+            -(TWO52 - 0.5),
+            -TWO52,
+            (-TWO52).next_down(),
+            (-TWO52).next_up(),
+            2_147_483_647.0,
+            2_147_483_647.5,
+            2_147_483_647.5_f64.next_down(),
+            -2_147_483_647.5,
+            -2_147_483_648.0,
+            -2_147_483_648.5,
+            1e20,
+            -1e20,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+        ];
+        for k in -100..=100 {
+            cases.push(f64::from(k) * 0.5);
+            cases.push(f64::from(k) * 0.25);
+        }
+        for x in cases {
+            let actual = round_ties_even_f64(x);
+            let expected = x.round_ties_even();
+            if expected.is_nan() {
+                assert!(actual.is_nan());
+            } else {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "x={x:?}");
+            }
+            let expected_lrint = if x.is_finite() {
+                x.round_ties_even()
+            } else {
+                0.0
+            };
+            assert_eq!(lrint_f64(x).to_bits(), expected_lrint.to_bits(), "lrint x={x:?}");
+            assert_eq!(lrint_f64_i32(x), expected_lrint as i32, "lrint_i32 x={x:?}");
+            if x.is_finite() && (0.0..TWO52).contains(&x) {
+                assert_eq!(
+                    round_ties_even_u64_small(x),
+                    x.round_ties_even() as u64,
+                    "u64 x={x:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round_sig_figs_boundaries_match_reference() {
+        let reference = |value: f64| -> f64 {
+            if value == 0.0 || !value.is_finite() {
+                return value;
+            }
+            let magnitude = value.abs().log10().floor() as i32;
+            let power = 5 - magnitude;
+            if !(-300..=300).contains(&power) {
+                return value;
+            }
+            let scale = 10f64.powi(power);
+            let rounded = (value * scale).round_ties_even() / scale;
+            if rounded.is_finite() { rounded } else { value }
+        };
+        let mut values = Vec::new();
+        for exp in -4..=7 {
+            let p = 10f64.powi(exp);
+            for v in [p.next_down(), p, p.next_up(), p * 1.234_565, p * 9.999_995] {
+                values.push(v);
+                values.push(-v);
+            }
+        }
+        for v in values {
+            assert_eq!(
+                round_sig_figs_6(v).to_bits(),
+                reference(v).to_bits(),
+                "sig_figs v={v:?}"
+            );
+            for dp in [0, 2, 3, 6] {
+                let s = 10f64.powi(dp);
+                let exp = (v * s).round_ties_even() / s;
+                assert_eq!(
+                    round_dp(v, dp as usize).to_bits(),
+                    exp.to_bits(),
+                    "round_dp v={v:?} dp={dp}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn round_sig_figs_common_range() {
